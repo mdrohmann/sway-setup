@@ -415,6 +415,24 @@ window#waybar {
     color: #5c5c5c;
 }
 
+/* Voice dictation (U+F130 fa-microphone). Grey while the daemon is not
+ * running, white while it waits, red while the mic is open -- the same red as
+ * a meeting in progress, because both mean "you are being heard". */
+#custom-voice {
+    padding: 0 8px;
+    color: #ffffff;
+}
+
+#custom-voice.voice-off,
+#custom-voice.voice-paused {
+    color: #5c5c5c;
+}
+
+#custom-voice.voice-dictating,
+#custom-voice.voice-busy {
+    color: #fb4934;
+}
+
 /* Slack (U+F198 fa-slack). White while running and quiet, like every other
  * always-present module here; the warning amber when something is addressed to
  * you; the inactive grey only when Slack is not running, the same way

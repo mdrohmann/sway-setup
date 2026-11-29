@@ -51,6 +51,10 @@ req   slurp                   slurp           # 1.6.0-1, for grimshot's area mod
 req   brightnessctl           brightnessctl   # 0.5.1-3.1build1
 req   wireplumber             wpctl           # 0.5.13-1ubuntu1
 req   pulseaudio-utils        paplay          # 1:17.0, the pomodoro chime
+opt   pipewire-bin            pw-record       # voice: the mic (wake word and dictation)
+opt   cargo                   cargo           # voice: built by bin/voice-setup
+opt   cmake                   cmake           # voice: whisper.cpp is built by cmake
+opt   libclang-dev            /usr/lib/llvm-22/lib/libclang.so  # voice: bindgen for whisper.cpp
 req   util-linux              setsid          # webapp launches Chrome detached
 
 # --- locking --------------------------------------------------------------

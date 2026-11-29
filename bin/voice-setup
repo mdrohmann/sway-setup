@@ -1,0 +1,33 @@
+#!/bin/sh
+# Build voice (voice/, Rust) and download its whisper model.
+#
+#   voice-setup            build, and fetch the default model if missing
+#   voice-setup <model>    also fetch another ggml model, e.g. ggml-base.en.bin
+#
+# The binary lands in voice/target/release/voice, which manifest links to
+# ~/.local/bin/voice -- so run this before install.sh on a new machine, and
+# again after changing voice/src. Models go to ~/.local/share/voice/models,
+# not the repo: they are hundreds of MB. Pick one with VOICE_MODEL.
+#
+# The default is small.en q5_1: on this laptop (Core Ultra 7 255U, CPU only)
+# it transcribes a 4 s utterance in ~0.5 s even in the power-saver profile.
+# large-v3-turbo was ~8 s for the same clip -- too slow without a GPU backend.
+set -eu
+
+REPO=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)
+MODELS=${XDG_DATA_HOME:-$HOME/.local/share}/voice/models
+BASE=https://huggingface.co/ggerganov/whisper.cpp/resolve/main
+
+(cd "$REPO/voice" && cargo build --release)
+
+mkdir -p "$MODELS"
+for m in ggml-small.en-q5_1.bin "$@"; do
+    [ -s "$MODELS/$m" ] && continue
+    echo "fetching $m"
+    curl -fL --progress-bar -o "$MODELS/$m.part" "$BASE/$m"
+    mv "$MODELS/$m.part" "$MODELS/$m"
+done
+
+# A running daemon still has the old binary and model loaded.
+pkill -f 'voice daemon$' 2>/dev/null && echo "stopped the running voice daemon; the next \$mod+y starts the new one"
+echo "voice ready: $REPO/voice/target/release/voice"

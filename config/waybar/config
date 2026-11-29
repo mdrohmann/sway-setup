@@ -11,7 +11,7 @@
 
     "modules-left": ["sway/workspaces", "sway/mode"],
     "modules-center": [],
-    "modules-right": ["custom/meetings", "custom/pomodoro", "custom/claude", "custom/slack", "custom/gmail",
+    "modules-right": ["custom/voice", "custom/meetings", "custom/pomodoro", "custom/claude", "custom/slack", "custom/gmail",
                       "privacy",
                       "cpu", "memory", "temperature", "bluetooth",
                       "custom/night-light", "custom/dnd", "tray",
@@ -26,6 +26,21 @@
     "sway/mode": {
         // Shows "resize" while you're in the resize binding mode.
         "format": "{}"
+    },
+
+    "custom/voice": {
+        // Dictation ("yoho", $mod+y, or click): a struck-out mic while the
+        // daemon is not running or the wake word is paused (right-click or
+        // $mod+Shift+y toggles), a white one while it listens, red with the target
+        // "workspace › tab" while the mic is open. The tooltip has the last
+        // thing it heard. The daemon sends RTMIN+11 on every change, so the
+        // slow interval only matters for noticing that it exited.
+        "exec": "$HOME/.local/bin/voice waybar",
+        "return-type": "json",
+        "interval": 30,
+        "signal": 11,
+        "on-click": "$HOME/.local/bin/voice dictate",
+        "on-click-right": "$HOME/.local/bin/voice listen"
     },
 
     "custom/meetings": {

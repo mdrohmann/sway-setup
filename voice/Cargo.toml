@@ -1,0 +1,14 @@
+[package]
+name = "voice"
+version = "0.1.0"
+edition = "2024"
+description = "Dictate prompts into herdr agents by voice"
+
+[dependencies]
+whisper-rs = "0.16"
+webrtc-vad = "0.4"
+serde_json = "1"
+regex = "1"
+
+[profile.release]
+opt-level = 3

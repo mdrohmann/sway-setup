@@ -13,3 +13,6 @@ config/sway/config.d/*
 # Writing drafts for the Medium post and the video. Working notes, not part of
 # the setup -- the repo ships a README, not an account of how it was written.
 drafts/
+
+# voice's Rust build output; bin/voice-setup makes it.
+voice/target/

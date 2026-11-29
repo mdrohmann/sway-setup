@@ -34,6 +34,9 @@ bin/foot-theme          .local/bin/foot-theme
 bin/night-light         .local/bin/night-light
 bin/dnd                 .local/bin/dnd
 bin/meetings            .local/bin/meetings
+bin/voice-setup         .local/bin/voice-setup
+# Built, not tracked: run bin/voice-setup first, or install.sh reports it missing.
+voice/target/release/voice  .local/bin/voice
 
 # Not part of the desktop -- nothing binds or execs it. It is the tool that
 # made the screenshot in the README, and it is handy on any sway machine.

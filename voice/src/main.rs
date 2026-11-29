@@ -1,0 +1,724 @@
+//! Dictate prompts into herdr agents by voice.
+//!
+//! Usage: voice [start|daemon|dictate|listen|waybar|transcribe <file.wav>]
+//!
+//! Saying "yoho" on its own, or `voice dictate` (bound to a sway key), starts
+//! dictation into the herdr pane that is focused at that moment. While dictating, every utterance is
+//! transcribed by whisper.cpp and typed into the agent's input box with
+//! `herdr pane send-text`, so you read it on screen as you go. An utterance
+//! that is only a meta command is carried out instead of typed:
+//!
+//!   "scratch that" / "delete last sentence"   remove the last utterance
+//!   "start over"                              remove everything typed
+//!   "new line"                                a line break in the prompt
+//!   "... yoho"                                type what came before, submit
+//!   "yoho" with nothing dictated              stop without submitting
+//!   "stop dictation"                          stop, leave the text
+//!   "cancel dictation"                        stop, remove the text
+//!
+//! The wake word: while idle the daemon keeps the mic open and transcribes
+//! every short utterance (up to 3 s; longer speech is never transcribed),
+//! starting dictation when one is nothing but "yoho". It does not listen while
+//! another app has the mic -- a Meet call, a huddle -- and `voice listen`
+//! pauses and resumes it. Audio never leaves the machine and is not kept.
+//!
+//! `voice start` (run by sway at login) starts the daemon; `voice dictate`
+//! also starts it on demand. It keeps the model loaded so dictation starts at
+//! once. VOICE_WAKE=0 turns the wake word off: the mic is then only open while
+//! dictating.
+//!
+//! The model is ~/.local/share/voice/models/$VOICE_MODEL (default
+//! ggml-small.en-q5_1.bin) -- see bin/voice-setup.
+
+use regex::Regex;
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
+use std::{env, fs, thread};
+use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
+
+const RATE: usize = 16_000;
+const FRAME: usize = RATE * 30 / 1000; // webrtc VAD takes 10, 20 or 30 ms frames
+const PREROLL: usize = 10; // frames kept from before speech is detected
+const START: usize = 5; // voiced frames in a row that start an utterance
+const HANGOVER: usize = 27; // ~800 ms of silence ends it
+const MAX_LEN: usize = 30 * RATE; // whisper's window
+const IDLE: Duration = Duration::from_secs(60); // silence that ends dictation
+
+// Biases whisper towards the words this is used with -- the submit word above all.
+const PROMPT: &str = "Yoho. Claude, herdr, sway, waybar, PR, TimescaleDB.";
+
+// U+F130 fa-microphone, U+F131 fa-microphone-slash.
+const MIC: &str = "\u{f130}";
+const MIC_OFF: &str = "\u{f131}";
+
+fn runtime_dir() -> PathBuf {
+    env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(env::temp_dir)
+}
+
+fn socket_path() -> PathBuf {
+    runtime_dir().join("voice.sock")
+}
+
+fn state_path() -> PathBuf {
+    runtime_dir().join("voice.json")
+}
+
+fn model_path() -> PathBuf {
+    let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let name = env::var("VOICE_MODEL").unwrap_or_else(|_| "ggml-small.en-q5_1.bin".into());
+    home.join(".local/share/voice/models").join(name)
+}
+
+fn notify(summary: &str, body: &str) {
+    let _ = Command::new("notify-send")
+        .args(["-a", "voice", "-u", "low", "-h", "string:x-dunst-stack-tag:voice", summary, body])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+// --- meta commands ------------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+enum Heard {
+    Text(String),
+    Submit(String), // text before the submit word, possibly empty
+    Scratch,
+    Clear,
+    NewLine,
+    Stop,
+    Cancel,
+    Nothing,
+}
+
+// The whole utterance must be the wake word, so it is not set off by "yoho"
+// in the middle of a conversation. Whisper writes it a few ways.
+static WAKE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(hey |ok )?((yo|yoo|your) ?(ho|hoe|hope|home|who|hoo) ?)+$").unwrap());
+
+fn is_wake(text: &str) -> bool {
+    WAKE.is_match(&normalize(&NOISE.replace_all(text, " ")))
+}
+
+static SUBMIT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:[\s,.!?-]*\byoo?[\s,-]*hoo?\b)+[\s,.!?]*$").unwrap());
+// Whisper's way of saying it heard no words: [BLANK_AUDIO], (music), ...
+// Also mixed in with words: "[ Inaudible ] Yo ho. [ Inaudible ]".
+static NOISE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s*[\[(*][^\])*]*[\])*]\s*").unwrap());
+
+fn normalize(s: &str) -> String {
+    s.to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn classify(text: &str) -> Heard {
+    let text = NOISE.replace_all(text, " ");
+    let text = text.trim();
+    if text.is_empty() {
+        return Heard::Nothing;
+    }
+    // An utterance that is only the wake word also submits -- including how
+    // whisper sometimes hears it ("your hope").
+    if is_wake(text) {
+        return Heard::Submit(String::new());
+    }
+    if let Some(m) = SUBMIT.find(text) {
+        return Heard::Submit(text[..m.start()].trim().to_string());
+    }
+    match normalize(text).as_str() {
+        "" => Heard::Nothing,
+        "scratch that" | "delete that" | "delete last sentence" | "delete the last sentence" => Heard::Scratch,
+        "start over" | "clear all" => Heard::Clear,
+        "new line" | "newline" | "next line" | "new paragraph" => Heard::NewLine,
+        "stop dictation" | "stop dictating" => Heard::Stop,
+        "cancel dictation" | "cancel" => Heard::Cancel,
+        _ => Heard::Text(text.to_string()),
+    }
+}
+
+// --- herdr ----------------------------------------------------------------------
+
+struct Target {
+    pane: String,
+    label: String,
+}
+
+fn herdr_json(args: &[&str]) -> serde_json::Value {
+    Command::new("herdr")
+        .args(args)
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice(&o.stdout).ok())
+        .unwrap_or_default()
+}
+
+// "workspace › tab", the label the $mod+g picker shows.
+fn label_of(list: &str, key: &str, id: &str) -> String {
+    herdr_json(&[list, "list"])["result"][format!("{list}s")]
+        .as_array()
+        .and_then(|a| a.iter().find(|x| x[key].as_str() == Some(id)))
+        .and_then(|x| x["label"].as_str())
+        .unwrap_or(id)
+        .to_string()
+}
+
+fn focused_pane() -> Option<Target> {
+    let v = herdr_json(&["pane", "list"]);
+    // VOICE_PANE pins the target, for trying it out on a scratch pane.
+    let want = env::var("VOICE_PANE").ok();
+    let p = v["result"]["panes"].as_array()?.iter().find(|p| match &want {
+        Some(id) => p["pane_id"].as_str() == Some(id),
+        None => p["focused"] == true,
+    })?;
+    let ws = label_of("workspace", "workspace_id", p["workspace_id"].as_str().unwrap_or(""));
+    let tab = label_of("tab", "tab_id", p["tab_id"].as_str().unwrap_or(""));
+    Some(Target { pane: p["pane_id"].as_str()?.to_string(), label: format!("{ws} › {tab}") })
+}
+
+fn herdr(args: &[&str]) {
+    match Command::new("herdr").args(args).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => eprintln!("voice: herdr {args:?}: {}", String::from_utf8_lossy(&o.stderr).trim()),
+        Err(e) => eprintln!("voice: herdr: {e}"),
+    }
+}
+
+fn send_text(pane: &str, text: &str) {
+    herdr(&["pane", "send-text", pane, text]);
+}
+
+fn send_keys(pane: &str, key: &str, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let mut args = vec!["pane", "send-keys", pane];
+    args.extend(std::iter::repeat_n(key, n));
+    herdr(&args);
+}
+
+// --- audio ------------------------------------------------------------------------
+
+enum Event {
+    Toggle,
+    Listen,
+    Utterance(Instant, Vec<i16>), // when the speech started, the samples
+}
+
+// pw-record writes raw s16 mono at 16 kHz to stdout; the thread cuts it into
+// utterances with the webrtc VAD and hands each one over with the moment it
+// started, so speech from before a dictation began can be dropped.
+fn record(tx: Sender<Event>) -> std::io::Result<Child> {
+    let mut child = Command::new("pw-record")
+        // Named, so mic_in_use_elsewhere can tell this stream from a call.
+        .args(["--rate", "16000", "--channels", "1", "--format", "s16", "-P", "{ application.name = voice }", "-"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut out = child.stdout.take().unwrap();
+    thread::spawn(move || {
+        let mut vad = webrtc_vad::Vad::new_with_rate_and_mode(
+            webrtc_vad::SampleRate::Rate16kHz,
+            webrtc_vad::VadMode::Aggressive,
+        );
+        let mut bytes = vec![0u8; FRAME * 2];
+        let mut pre: VecDeque<Vec<i16>> = VecDeque::new();
+        let (mut speaking, mut run, mut silence, mut voiced) = (false, 0, 0, 0);
+        let mut buf: Vec<i16> = Vec::new();
+        let mut began = Instant::now();
+        while out.read_exact(&mut bytes).is_ok() {
+            let frame: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            let is_voice = vad.is_voice_segment(&frame).unwrap_or(false);
+            if !speaking {
+                run = if is_voice { run + 1 } else { 0 };
+                pre.push_back(frame);
+                if pre.len() > PREROLL {
+                    pre.pop_front();
+                }
+                if run >= START {
+                    speaking = true;
+                    voiced = run;
+                    silence = 0;
+                    buf = pre.drain(..).flatten().collect();
+                    began = Instant::now() - Duration::from_millis(30 * buf.len() as u64 / FRAME as u64);
+                }
+                continue;
+            }
+            buf.extend_from_slice(&frame);
+            if is_voice {
+                voiced += 1;
+                silence = 0;
+            } else {
+                silence += 1;
+            }
+            if silence >= HANGOVER || buf.len() >= MAX_LEN {
+                // A cough or a door is a few voiced frames; a word is more.
+                if voiced >= 10 && tx.send(Event::Utterance(began, std::mem::take(&mut buf))).is_err() {
+                    return;
+                }
+                speaking = false;
+                run = 0;
+                buf.clear();
+            }
+        }
+    });
+    Ok(child)
+}
+
+// Is anything besides us recording? Then it is a call, and the wake word stays
+// out of it.
+fn mic_in_use_elsewhere() -> bool {
+    let Ok(o) = Command::new("pactl").args(["-f", "json", "list", "source-outputs"]).output() else {
+        return false;
+    };
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap_or_default();
+    v.as_array().is_some_and(|a| {
+        a.iter().any(|x| {
+            let p = &x["properties"];
+            p["application.name"].as_str() != Some("voice")
+                && p["media.class"].as_str().is_none_or(|c| c.contains("Input"))
+        })
+    })
+}
+
+// The one pw-record, running while there is something to listen for.
+struct Mic {
+    child: Option<Child>,
+    tx: Sender<Event>,
+}
+
+impl Mic {
+    fn set(&mut self, on: bool) {
+        match (on, self.child.is_some()) {
+            (true, false) => match record(self.tx.clone()) {
+                Ok(c) => self.child = Some(c),
+                Err(e) => notify("Voice", &format!("pw-record: {e}")),
+            },
+            (false, true) => {
+                let mut c = self.child.take().unwrap();
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+            _ => {}
+        }
+    }
+}
+
+const WAKE_MAX: usize = 3 * RATE; // longer than this is talk, not the wake word
+
+// --- transcription ------------------------------------------------------------------
+
+struct Stt {
+    ctx: WhisperContext,
+    threads: i32,
+}
+
+impl Stt {
+    fn load() -> Result<Stt, String> {
+        let path = model_path();
+        let ctx = WhisperContext::new_with_params(
+            path.to_str().ok_or("model path is not UTF-8")?,
+            WhisperContextParameters::default(),
+        )
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+        let threads = env::var("VOICE_THREADS")
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get().min(8) as i32));
+        Ok(Stt { ctx, threads })
+    }
+
+    fn transcribe(&self, pcm: &[i16]) -> Result<String, String> {
+        let audio: Vec<f32> = pcm.iter().map(|&s| s as f32 / 32768.0).collect();
+        let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+        p.set_language(Some("en"));
+        p.set_n_threads(self.threads);
+        p.set_initial_prompt(PROMPT);
+        p.set_no_context(true);
+        p.set_single_segment(true);
+        p.set_suppress_blank(true);
+        // The encoder always works on a 30 s window (1500 frames of 20 ms), so a
+        // 3 s utterance costs as much as a 30 s one. Shrinking the window to the
+        // clip (plus a second) is what makes the larger models usable on a CPU.
+        if env::var_os("VOICE_FULL_CTX").is_none() {
+            let secs = pcm.len() as f32 / RATE as f32 + 1.0;
+            p.set_audio_ctx(((secs * 50.0) as i32).clamp(64, 1500));
+        }
+        p.set_print_progress(false);
+        p.set_print_realtime(false);
+        p.set_print_special(false);
+        p.set_print_timestamps(false);
+        let mut state = self.ctx.create_state().map_err(|e| e.to_string())?;
+        state.full(p, &audio).map_err(|e| e.to_string())?;
+        let mut text = String::new();
+        for seg in state.as_iter() {
+            text.push_str(&seg.to_string());
+        }
+        Ok(text.trim().to_string())
+    }
+}
+
+// --- the daemon -----------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Idle,
+    Dictating,
+    Busy,
+}
+
+struct Ui {
+    mode: Mode,
+    listening: bool,
+    label: String,
+    last: String,
+}
+
+impl Ui {
+    fn show(&self) {
+        let mode = match self.mode {
+            Mode::Idle => "idle",
+            Mode::Dictating => "dictating",
+            Mode::Busy => "busy",
+        };
+        let v = serde_json::json!({"mode": mode, "listening": self.listening, "label": self.label, "last": self.last});
+        let tmp = state_path().with_extension("tmp");
+        if fs::write(&tmp, v.to_string()).is_ok() {
+            let _ = fs::rename(&tmp, state_path());
+        }
+        let _ = Command::new("pkill").args(["-RTMIN+11", "-x", "waybar"]).status();
+    }
+}
+
+struct Dictation {
+    target: Target,
+    typed: Vec<usize>, // characters typed per utterance, for "scratch that"
+    since: Instant,
+    heard_at: Instant,
+}
+
+impl Dictation {
+    fn total(&self) -> usize {
+        self.typed.iter().sum()
+    }
+
+    fn type_text(&mut self, text: &str) {
+        let s = if self.typed.is_empty() { text.to_string() } else { format!(" {text}") };
+        send_text(&self.target.pane, &s);
+        self.typed.push(s.chars().count());
+    }
+
+    fn erase(&mut self, n: usize) {
+        send_keys(&self.target.pane, "backspace", n);
+    }
+}
+
+fn start_dictation(ui: &mut Ui) -> Option<Dictation> {
+    let Some(target) = focused_pane() else {
+        notify("Voice", "No focused herdr pane");
+        return None;
+    };
+    ui.mode = Mode::Dictating;
+    ui.label = target.label.clone();
+    ui.last.clear();
+    ui.show();
+    let now = Instant::now();
+    Some(Dictation { target, typed: Vec::new(), since: now, heard_at: now })
+}
+
+fn daemon() -> Result<(), String> {
+    let sock = socket_path();
+    if UnixStream::connect(&sock).is_ok() {
+        return Err("already running".into());
+    }
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
+    let wake = env::var("VOICE_WAKE").map_or(true, |v| v != "0");
+    let mut ui = Ui { mode: Mode::Idle, listening: wake, label: String::new(), last: "loading the model…".into() };
+    ui.show();
+    let stt = Stt::load()?;
+    ui.last.clear();
+    ui.show();
+
+    let (tx, rx): (Sender<Event>, Receiver<Event>) = mpsc::channel();
+    let ctl = tx.clone();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let mut line = String::new();
+            if BufReader::new(&conn).read_line(&mut line).is_ok() {
+                let _ = match line.trim() {
+                    "dictate" => ctl.send(Event::Toggle),
+                    "listen" => ctl.send(Event::Listen),
+                    _ => Ok(()), // "ping", from `voice start`
+                };
+            }
+        }
+    });
+
+    let mut mic = Mic { child: None, tx: tx.clone() };
+    let mut cur: Option<Dictation> = None;
+    loop {
+        mic.set(cur.is_some() || ui.listening);
+        let ev = match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok(ev) => ev,
+            Err(RecvTimeoutError::Timeout) => {
+                if cur.as_ref().is_some_and(|d| d.heard_at.elapsed() > IDLE) {
+                    cur = None;
+                    ui.mode = Mode::Idle;
+                    ui.last = "stopped after a minute of silence".into();
+                    ui.show();
+                }
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        };
+        match ev {
+            Event::Listen => {
+                ui.listening = !ui.listening;
+                ui.last = if ui.listening { "listening for \"yoho\"" } else { "wake word paused" }.into();
+                ui.show();
+            }
+            Event::Toggle => {
+                if cur.take().is_some() {
+                    ui.mode = Mode::Idle;
+                    ui.show();
+                } else {
+                    cur = start_dictation(&mut ui);
+                }
+            }
+            Event::Utterance(began, pcm) => {
+                let secs = pcm.len() as f32 / RATE as f32;
+                let Some(d) = cur.as_mut() else {
+                    // Idle: only a short utterance can be the wake word, and
+                    // nothing is transcribed while a call has the mic.
+                    if !ui.listening || pcm.len() > WAKE_MAX || mic_in_use_elsewhere() {
+                        continue;
+                    }
+                    let t0 = Instant::now();
+                    let text = stt.transcribe(&pcm).unwrap_or_default();
+                    let woke = is_wake(&text);
+                    eprintln!("voice: idle {secs:.1}s, {:.2}s whisper: {text:?}{}", t0.elapsed().as_secs_f32(),
+                        if woke { " -> wake" } else { "" });
+                    if woke {
+                        cur = start_dictation(&mut ui);
+                    }
+                    continue;
+                };
+                if began < d.since {
+                    continue; // started before this dictation: the wake word itself, say
+                }
+                ui.mode = Mode::Busy;
+                ui.show();
+                let t0 = Instant::now();
+                let text = stt.transcribe(&pcm).unwrap_or_else(|e| {
+                    eprintln!("voice: whisper: {e}");
+                    String::new()
+                });
+                eprintln!("voice: {secs:.1}s audio, {:.2}s whisper: {text:?}", t0.elapsed().as_secs_f32());
+                d.heard_at = Instant::now();
+                ui.mode = Mode::Dictating;
+                let heard = classify(&text);
+                if heard != Heard::Nothing {
+                    ui.last = text;
+                }
+                let mut done = false;
+                match heard {
+                    Heard::Nothing => {}
+                    Heard::Text(t) => d.type_text(&t),
+                    Heard::Scratch => {
+                        if let Some(n) = d.typed.pop() {
+                            d.erase(n);
+                        }
+                    }
+                    Heard::Clear => {
+                        let n = d.total();
+                        d.erase(n);
+                        d.typed.clear();
+                    }
+                    Heard::NewLine => {
+                        // herdr sends shift+enter as a plain CR, which would submit.
+                        // Backslash-Enter is Claude Code's portable line break, and
+                        // leaves one character to erase.
+                        send_text(&d.target.pane, "\\");
+                        send_keys(&d.target.pane, "enter", 1);
+                        d.typed.push(1);
+                    }
+                    Heard::Submit(t) => {
+                        if !t.is_empty() {
+                            d.type_text(&t);
+                        }
+                        // "yoho" with nothing dictated is a way out, not an
+                        // empty prompt: stop without pressing Enter.
+                        if d.typed.is_empty() {
+                            ui.last = "cancelled: nothing dictated".into();
+                        } else {
+                            send_keys(&d.target.pane, "enter", 1);
+                        }
+                        done = true;
+                    }
+                    Heard::Stop => done = true,
+                    Heard::Cancel => {
+                        let n = d.total();
+                        d.erase(n);
+                        done = true;
+                    }
+                }
+                if done {
+                    cur = None;
+                    ui.mode = Mode::Idle;
+                }
+                ui.show();
+            }
+        }
+    }
+}
+
+// --- clients ----------------------------------------------------------------------------
+
+fn send(cmd: &str) -> std::io::Result<()> {
+    UnixStream::connect(socket_path())?.write_all(format!("{cmd}\n").as_bytes())
+}
+
+// Send cmd to the daemon, starting it first if it is not running.
+fn client(cmd: &str) -> Result<(), String> {
+    if send(cmd).is_ok() {
+        return Ok(());
+    }
+    // Not running: start it, then wait for the model to load and the socket to appear.
+    let exe = env::current_exe().map_err(|e| e.to_string())?;
+    let log = fs::File::create(runtime_dir().join("voice.log")).map_err(|e| e.to_string())?;
+    Command::new("setsid")
+        .arg(exe)
+        .arg("daemon")
+        .stdin(Stdio::null())
+        .stdout(log.try_clone().map_err(|e| e.to_string())?)
+        .stderr(log)
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let t0 = Instant::now();
+    while t0.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_millis(100));
+        if send(cmd).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(format!("the daemon did not start, see {}", runtime_dir().join("voice.log").display()))
+}
+
+fn waybar() {
+    let running = UnixStream::connect(socket_path()).is_ok();
+    let st: serde_json::Value = fs::read(state_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut mode = if running { st["mode"].as_str().unwrap_or("idle") } else { "off" };
+    if mode == "idle" && st["listening"] == false {
+        mode = "paused";
+    }
+    let label = st["label"].as_str().unwrap_or("");
+    let last = st["last"].as_str().unwrap_or("");
+    let text = match mode {
+        "dictating" | "busy" => format!("{MIC} {label}"),
+        "idle" => MIC.to_string(),
+        _ => MIC_OFF.to_string(), // off, paused
+    };
+    let tip = match mode {
+        "off" => "Voice: not running -- $mod+y starts dictation".to_string(),
+        "paused" => format!("Voice: wake word paused -- $mod+Shift+y or right-click resumes\n$mod+y dictates into the focused agent\n{last}"),
+        "idle" => format!("Voice: say \"yoho\" or $mod+y to dictate into the focused agent\n$mod+Shift+y or right-click pauses listening\n{last}"),
+        _ => format!(
+            "Dictating into {label}\nSay \"yoho\" to submit, \"scratch that\", \"start over\", \"stop dictation\"\n\nLast: {last}"
+        ),
+    };
+    println!("{}", serde_json::json!({"text": text, "class": [format!("voice-{mode}")], "tooltip": tip}));
+}
+
+fn transcribe_file(path: &str) -> Result<(), String> {
+    // Raw 16 kHz mono s16: either a .wav (header skipped) or headerless .raw.
+    let mut bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    if bytes.starts_with(b"RIFF") {
+        bytes.drain(..44);
+    }
+    let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+    let stt = Stt::load()?;
+    let t0 = Instant::now();
+    let text = stt.transcribe(&pcm)?;
+    println!("{:.2}s  {:?}  {:?}", t0.elapsed().as_secs_f32(), classify(&text), text);
+    Ok(())
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let r = match args.get(1).map(String::as_str) {
+        Some("daemon") => daemon(),
+        Some("dictate") | None => client("dictate"),
+        Some("listen") => client("listen"),
+        Some("start") => client("ping"),
+        Some("waybar") => {
+            waybar();
+            Ok(())
+        }
+        Some("transcribe") if args.len() == 3 => transcribe_file(&args[2]),
+        _ => Err("usage: voice [start|daemon|dictate|listen|waybar|transcribe <file.wav>]".into()),
+    };
+    if let Err(e) = r {
+        eprintln!("voice: {e}");
+        notify("Voice", &e);
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_commands() {
+        assert_eq!(classify("Scratch that."), Heard::Scratch);
+        assert_eq!(classify("Delete the last sentence!"), Heard::Scratch);
+        assert_eq!(classify("Start over."), Heard::Clear);
+        assert_eq!(classify("New line."), Heard::NewLine);
+        assert_eq!(classify("Stop dictation."), Heard::Stop);
+        assert_eq!(classify("[BLANK_AUDIO]"), Heard::Nothing);
+        assert_eq!(classify(" (music) "), Heard::Nothing);
+    }
+
+    #[test]
+    fn submit_word() {
+        assert_eq!(classify("Yoho."), Heard::Submit(String::new()));
+        assert_eq!(classify("Yo-ho!"), Heard::Submit(String::new()));
+        assert_eq!(classify("Run the tests, yoho."), Heard::Submit("Run the tests".into()));
+        assert_eq!(classify("Run the tests. Yo ho."), Heard::Submit("Run the tests".into()));
+        assert_eq!(classify("Fix the yoyo bug."), Heard::Text("Fix the yoyo bug.".into()));
+        assert_eq!(classify("Your hope."), Heard::Submit(String::new()));
+        assert_eq!(classify("Yoohoo."), Heard::Submit(String::new()));
+        assert_eq!(classify("Run it. Yo ho. Yo ho!"), Heard::Submit("Run it".into()));
+        assert_eq!(
+            classify("[ Inaudible ] Yo ho. [ Inaudible ] Yo ho. [ Inaudible ]"),
+            Heard::Submit(String::new())
+        );
+        assert_eq!(classify("Check [CLICKING] the logs."), Heard::Text("Check the logs.".into()));
+    }
+
+    #[test]
+    fn wake_word() {
+        for w in ["Yoho.", "Yo-ho. Yo-ho.", "Yo ho!", "Hey, yoho.", "Your hope.", "Yo, who?", "Yoohoo.", "Your home.", "[ Inaudible ] Yo ho."] {
+            assert!(is_wake(w), "{w}");
+        }
+        for w in ["This is your hope.", "Yoho, run the tests.", "Yo.", "Hope so.", "Who?"] {
+            assert!(!is_wake(w), "{w}");
+        }
+    }
+}

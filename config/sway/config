@@ -349,6 +349,18 @@ bindsym $mod+r mode "resize"
     #: Meetings: today's list, Enter joins the next one
     bindsym $mod+u exec ~/.local/bin/meetings menu
 
+    # Dictation into the focused herdr agent -- see voice/src/main.rs. Say
+    # "yoho" on its own (or press $mod+y), then speak: each sentence is typed
+    # into the agent's input as you go; "scratch that", "start over", "new
+    # line", and "yoho" again to submit. Pressing $mod+y again stops, leaving
+    # the text. The daemon starts at login so the wake word works; it ignores
+    # the mic while a call has it, and $mod+Shift+y pauses it.
+    #: Voice: dictate into the focused herdr agent, "yoho" submits
+    bindsym $mod+y exec ~/.local/bin/voice dictate
+    #: Voice: pause or resume listening for "yoho"
+    bindsym $mod+Shift+y exec ~/.local/bin/voice listen
+    exec ~/.local/bin/voice start
+
     # Jump to a Claude Code session by name -- see ~/.local/bin/claude-sessions.
     # Lists every live session, most recently prompted first, with whether it is
     # working or waiting on you, and focuses the one you pick (through tmux, and
