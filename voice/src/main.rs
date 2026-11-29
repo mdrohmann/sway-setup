@@ -16,6 +16,15 @@
 //!   "stop dictation"                          stop, leave the text
 //!   "cancel dictation"                        stop, remove the text
 //!
+//! and, as the first thing said, to move before dictating:
+//!
+//!   "switch to <name>" / "go to <name>"       a herdr agent ("scribecut sway")
+//!                                             or a sway workspace ("slack")
+//!   "next" / "next waiting"                   the next agent that wants you
+//!
+//! Landing on an agent keeps the dictation going, into that agent; landing on
+//! a workspace ends it.
+//!
 //! The wake word: while idle the daemon keeps the mic open and transcribes
 //! every short utterance (up to 3 s; longer speech is never transcribed),
 //! starting dictation when one is nothing but "yoho". It does not listen while
@@ -96,8 +105,21 @@ enum Heard {
     NewLine,
     Stop,
     Cancel,
+    Goto(String, bool), // "switch to <name>"; true when said without "to"
+    Next,         // "next waiting"
     Nothing,
 }
+
+// Commands, only as the first thing said in a dictation (see the daemon):
+// later in a prompt, "go to the logs" is just words.
+// "to" is optional, and whisper sometimes hears "switch to" as "sway": a
+// sentence without it that names nothing is typed as text after all.
+static GOTO: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:switch|sway|go|jump|change|move)(?: over| back)?( to)? (.+)$").unwrap()
+});
+static NEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:go to |switch to )?(?:the )?next(?: one| waiting| agent| session| ready)?$").unwrap()
+});
 
 // The whole utterance must be the wake word, so it is not set off by "yoho"
 // in the middle of a conversation. Whisper writes it a few ways.
@@ -124,6 +146,24 @@ fn normalize(s: &str) -> String {
         .join(" ")
 }
 
+// "Switch to slack. Yo-ho." -> ["Switch to slack.", "Yo-ho."]: split after
+// . ! ? followed by a space.
+fn sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut prev = ' ';
+    for (i, c) in text.char_indices() {
+        if c.is_whitespace() && matches!(prev, '.' | '!' | '?') {
+            out.push(text[start..i].trim());
+            start = i;
+        }
+        prev = c;
+    }
+    out.push(text[start..].trim());
+    out.retain(|s| !s.is_empty());
+    out
+}
+
 fn classify(text: &str) -> Heard {
     let text = NOISE.replace_all(text, " ");
     let text = text.trim();
@@ -138,7 +178,14 @@ fn classify(text: &str) -> Heard {
     if let Some(m) = SUBMIT.find(text) {
         return Heard::Submit(text[..m.start()].trim().to_string());
     }
-    match normalize(text).as_str() {
+    let norm = normalize(text);
+    if NEXT.is_match(&norm) {
+        return Heard::Next;
+    }
+    if let Some(c) = GOTO.captures(&norm) {
+        return Heard::Goto(c[2].to_string(), c.get(1).is_none());
+    }
+    match norm.as_str() {
         "" => Heard::Nothing,
         "scratch that" | "delete that" | "delete last sentence" | "delete the last sentence" => Heard::Scratch,
         "start over" | "clear all" => Heard::Clear,
@@ -207,6 +254,26 @@ fn send_keys(pane: &str, key: &str, n: usize) {
     let mut args = vec!["pane", "send-keys", pane];
     args.extend(std::iter::repeat_n(key, n));
     herdr(&args);
+}
+
+// claude-sessions does the matching and the focusing, the same code the $mod+g
+// picker uses. Its one line of output says where it landed: "agent <label>"
+// for a herdr pane, anything else for a sway workspace or window.
+fn navigate(args: &[&str], quiet: bool) -> Result<String, String> {
+    let home = env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let mut cmd = Command::new(home.join(".local/bin/claude-sessions"));
+    if quiet {
+        cmd.env("CLAUDE_SESSIONS_QUIET", "1");
+    }
+    let o = cmd
+        .args(args)
+        .output()
+        .map_err(|e| format!("claude-sessions: {e}"))?;
+    if o.status.success() {
+        Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
+    }
 }
 
 // --- audio ------------------------------------------------------------------------
@@ -529,50 +596,93 @@ fn daemon() -> Result<(), String> {
                 eprintln!("voice: {secs:.1}s audio, {:.2}s whisper: {text:?}", t0.elapsed().as_secs_f32());
                 d.heard_at = Instant::now();
                 ui.mode = Mode::Dictating;
-                let heard = classify(&text);
-                if heard != Heard::Nothing {
-                    ui.last = text;
-                }
                 let mut done = false;
-                match heard {
-                    Heard::Nothing => {}
-                    Heard::Text(t) => d.type_text(&t),
-                    Heard::Scratch => {
-                        if let Some(n) = d.typed.pop() {
+                // Sentence by sentence: one breath can hold a command, the
+                // prompt and "yoho" ("Switch to slack. Yoho."), and whatever
+                // follows the one that ends the dictation is dropped.
+                for sentence in sentences(&text) {
+                    let mut heard = classify(sentence);
+                    if matches!(heard, Heard::Goto(..) | Heard::Next) && !d.typed.is_empty() {
+                        heard = Heard::Text(sentence.to_string());
+                    }
+                    if heard != Heard::Nothing {
+                        ui.last = text.clone();
+                    }
+                    match heard {
+                        Heard::Nothing => {}
+                        Heard::Text(t) => d.type_text(&t),
+                        Heard::Scratch => {
+                            if let Some(n) = d.typed.pop() {
+                                d.erase(n);
+                            }
+                        }
+                        Heard::Clear => {
+                            let n = d.total();
                             d.erase(n);
+                            d.typed.clear();
                         }
-                    }
-                    Heard::Clear => {
-                        let n = d.total();
-                        d.erase(n);
-                        d.typed.clear();
-                    }
-                    Heard::NewLine => {
-                        // herdr sends shift+enter as a plain CR, which would submit.
-                        // Backslash-Enter is Claude Code's portable line break, and
-                        // leaves one character to erase.
-                        send_text(&d.target.pane, "\\");
-                        send_keys(&d.target.pane, "enter", 1);
-                        d.typed.push(1);
-                    }
-                    Heard::Submit(t) => {
-                        if !t.is_empty() {
-                            d.type_text(&t);
-                        }
-                        // "yoho" with nothing dictated is a way out, not an
-                        // empty prompt: stop without pressing Enter.
-                        if d.typed.is_empty() {
-                            ui.last = "cancelled: nothing dictated".into();
-                        } else {
+                        Heard::NewLine => {
+                            // herdr sends shift+enter as a plain CR, which would submit.
+                            // Backslash-Enter is Claude Code's portable line break, and
+                            // leaves one character to erase.
+                            send_text(&d.target.pane, "\\");
                             send_keys(&d.target.pane, "enter", 1);
+                            d.typed.push(1);
                         }
-                        done = true;
+                        Heard::Submit(t) => {
+                            if !t.is_empty() {
+                                d.type_text(&t);
+                            }
+                            // "yoho" with nothing dictated is a way out, not an
+                            // empty prompt: stop without pressing Enter.
+                            if d.typed.is_empty() {
+                                ui.last = "cancelled: nothing dictated".into();
+                            } else {
+                                send_keys(&d.target.pane, "enter", 1);
+                            }
+                            done = true;
+                        }
+                        Heard::Goto(_, _) | Heard::Next => {
+                            let r = match &heard {
+                                Heard::Goto(name, loose) => navigate(&["goto", name], *loose),
+                                _ => navigate(&["next"], false),
+                            };
+                            match r {
+                                // Landed on an agent: keep dictating, into it now.
+                                Ok(at) if at.starts_with("agent ") => {
+                                    thread::sleep(Duration::from_millis(150)); // herdr settling its focus
+                                    match focused_pane() {
+                                        Some(t) => {
+                                            ui.label = t.label.clone();
+                                            ui.last = format!("now at {}", t.label);
+                                            d.target = t;
+                                            d.since = Instant::now();
+                                        }
+                                        None => done = true,
+                                    }
+                                }
+                                Ok(at) => {
+                                    ui.last = format!("now at {}", at.split_once(' ').map_or(at.as_str(), |x| x.1));
+                                    done = true;
+                                }
+                                Err(e) => match heard {
+                                    // "Go fix the tests" was a prompt after all.
+                                    Heard::Goto(_, true) => d.type_text(sentence),
+                                    // Not found or ambiguous: say so and keep listening,
+                                    // so the name can simply be said again.
+                                    _ => ui.last = e,
+                                },
+                            }
+                        }
+                        Heard::Stop => done = true,
+                        Heard::Cancel => {
+                            let n = d.total();
+                            d.erase(n);
+                            done = true;
+                        }
                     }
-                    Heard::Stop => done = true,
-                    Heard::Cancel => {
-                        let n = d.total();
-                        d.erase(n);
-                        done = true;
+                    if done {
+                        break;
                     }
                 }
                 if done {
@@ -639,7 +749,7 @@ fn waybar() {
         "paused" => format!("Voice: wake word paused -- $mod+Shift+y or right-click resumes\n$mod+y dictates into the focused agent\n{last}"),
         "idle" => format!("Voice: say \"yoho\" or $mod+y to dictate into the focused agent\n$mod+Shift+y or right-click pauses listening\n{last}"),
         _ => format!(
-            "Dictating into {label}\nSay \"yoho\" to submit, \"scratch that\", \"start over\", \"stop dictation\"\n\nLast: {last}"
+            "Dictating into {label}\nSay \"yoho\" to submit, \"scratch that\", \"start over\", \"stop dictation\"\nFirst thing said: \"switch to <name>\", \"next\"\n\nLast: {last}"
         ),
     };
     println!("{}", serde_json::json!({"text": text, "class": [format!("voice-{mode}")], "tooltip": tip}));
@@ -710,6 +820,24 @@ mod tests {
             Heard::Submit(String::new())
         );
         assert_eq!(classify("Check [CLICKING] the logs."), Heard::Text("Check the logs.".into()));
+    }
+
+    #[test]
+    fn navigation() {
+        assert_eq!(classify("Switch to scribecut sway."), Heard::Goto("scribecut sway".into(), false));
+        assert_eq!(classify("Go to the Slack workspace."), Heard::Goto("the slack workspace".into(), false));
+        assert_eq!(classify("Sway slack."), Heard::Goto("slack".into(), true));
+        assert_eq!(classify("Go fix the tests."), Heard::Goto("fix the tests".into(), true));
+        assert_eq!(
+            sentences("Sway slack. Yo-ho. Sway slack."),
+            vec!["Sway slack.", "Yo-ho.", "Sway slack."]
+        );
+        assert_eq!(sentences("Run the tests, yoho."), vec!["Run the tests, yoho."]);
+        assert_eq!(classify("Next waiting."), Heard::Next);
+        assert_eq!(classify("Next."), Heard::Next);
+        assert_eq!(classify("Go to the next one."), Heard::Next);
+        assert_eq!(classify("Next line."), Heard::NewLine);
+        assert_eq!(classify("Next, fix the tests."), Heard::Text("Next, fix the tests.".into()));
     }
 
     #[test]

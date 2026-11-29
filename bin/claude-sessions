@@ -960,12 +960,150 @@ def cmd_pick():
                "claude-sessions", timeout=4000)
 
 
+# --- voice: goto and next --------------------------------------------------
+# Both print one line saying where they landed -- "agent <label>" for a herdr
+# pane (the voice daemon keeps dictating into it), "window <label>" or
+# "workspace <name>" otherwise -- and exit 1 with the reason when they could
+# not go anywhere.
+def say(kind, label):
+    print(f"{kind} {label}")
+
+
+def fail(msg):
+    print(msg, file=sys.stderr)
+    # The voice daemon sets it when a miss is not news: "go fix the tests"
+    # names nothing, and gets typed as a prompt instead.
+    if not os.environ.get("CLAUDE_SESSIONS_QUIET"):
+        notify("low", "Voice", msg, "voice", timeout=4000)
+    sys.exit(1)
+
+
+def focus_herdr(pane):
+    win = herdr_client_win()
+    if win:
+        run("swaymsg", f"[con_id={win[0]}] focus")
+    run(HERDR, "workspace", "focus", pane.ws_id)
+    if pane.tab_id:
+        run(HERDR, "tab", "focus", pane.tab_id)
+    if pane.pane_id:
+        run(HERDR, "agent", "focus", pane.pane_id)
+
+
+# What gets dropped from "switch to the scribecut workspace": filler, and the
+# words for the kind of thing, which no label spells out.
+FILLER = {"the", "a", "an", "my", "to", "session", "agent", "workspace", "tab", "pane",
+          "window", "please", "with", "on"}    # "one on one" -> 1 1, for a "1-1" tab
+NUMBERS = {w: str(i) for i, ws in enumerate(
+    [("zero",), ("one", "first"), ("two", "second"), ("three", "third"), ("four", "fourth"),
+     ("five", "fifth"), ("six", "sixth"), ("seven", "seventh"), ("eight", "eighth"),
+     ("nine", "ninth"), ("ten", "tenth")]) for w in ws}
+
+
+def tokens(s):
+    return re.findall(r"[a-z0-9]+", s.lower())
+
+
+def query_tokens(words):
+    out = []
+    for t in tokens(" ".join(words)):
+        if t in NUMBERS:
+            out.append(NUMBERS[t])
+        elif t not in FILLER:
+            out.append(t)
+    return out
+
+
+# Every query word has to land on its own word of the name, exactly (2) or as
+# a prefix either way (1) -- "scribe" finds "scribecut". The best total wins,
+# and of equals the name with the fewest words left over, so "scribecut"
+# alone picks the herdr workspace rather than one of its tabs.
+def score(q, name):
+    cs = tokens(name)
+    total, used = 0, set()
+    for t in q:
+        best = 0
+        for i, c in enumerate(cs):
+            if i in used:
+                continue
+            if c == t:
+                best, hit = 2, i
+                break
+            if len(t) >= 3 and len(c) >= 3 and (c.startswith(t) or t.startswith(c)) and best < 1:
+                best, hit = 1, i
+        if not best:
+            return None
+        total += best
+        used.add(hit)
+    return (total, -(len(cs) - len(used)))
+
+
+def cmd_goto():
+    q = query_tokens(sys.argv[2:])
+    if not q:
+        fail("Switch to what?")
+    cands = []    # (name, kind, label, action, group)
+    seen_ws = {}
+    for _, pane in herdr_list():
+        seen_ws.setdefault(pane.ws_id, pane)
+        cands.append((f"{pane.ws_label} {pane.tab_label} {pane.title}", "agent", pane.label(),
+                      lambda pane=pane: focus_herdr(pane), pane.ws_id))
+    for ws_id, pane in seen_ws.items():
+        # The workspace itself: herdr lands on whichever tab it last showed.
+        ws = Pane("", ws_id, "", pane.ws_label, "", "")
+        cands.append((pane.ws_label, "agent", pane.ws_label, lambda ws=ws: focus_herdr(ws), ws_id))
+    # "switch to herdr": the herdr window itself, on whichever pane it shows.
+    win = herdr_client_win()
+    if win:
+        cands.append(("herdr", "agent", "herdr",
+                      lambda: run("swaymsg", f"[con_id={win[0]}] focus"), "herdr"))
+    try:
+        sway = json.loads(run("swaymsg", "-t", "get_workspaces", "-r") or "[]")
+    except ValueError:
+        sway = []
+    for w in sway:
+        name = w.get("name") or ""
+        cands.append((name, "workspace", name,
+                      lambda name=name: run("swaymsg", "workspace", name), "sway:" + name))
+    scored = sorted(((sc, c) for c in cands if (sc := score(q, c[0]))), key=lambda x: x[0], reverse=True)
+    if not scored:
+        fail(f"Nothing called \"{' '.join(sys.argv[2:])}\"")
+    # A name said in full (nothing left over) wins outright. Otherwise an equal
+    # score somewhere else -- "twilio" is a tab in two herdr workspaces -- is
+    # a question, not a coin toss; within one workspace the fewest leftover
+    # words already decided it.
+    (total, extra), top = scored[0]
+    if extra < 0:
+        rivals = {c[2] for sc, c in scored if sc[0] == total and c[4] != top[4]}
+        if rivals:
+            fail("Which one? " + ", ".join([top[2]] + sorted(rivals)))
+    _, kind, label, action, _ = top
+    action()
+    say(kind, label)
+
+
+# The same order as the bar and the picker: blocked on you first, then the
+# most recently finished. Saying it again moves on from the one you are at.
+def cmd_next():
+    rows = [r for r in enumerate_sessions() if r.rank <= 1]
+    if not rows:
+        fail("Nothing is waiting")
+    focused = next((pane.pane_id for p, pane in herdr_list() if p.get("focused")), None)
+    for r in rows:
+        r.resolve()
+    at = next((i for i, r in enumerate(rows) if r.pane and r.pane.pane_id == focused), -1)
+    for r in rows[at + 1:] + rows[:at + 1]:
+        if focus(r):
+            say("agent" if r.host == "herdr" else "window", r.label() or r.display_name())
+            return
+    fail("No window found for the waiting sessions")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "menu"
     handler = {"list": cmd_list, "menu": cmd_menu, "pick": cmd_pick,
-               "waybar": cmd_waybar}.get(cmd)
+               "waybar": cmd_waybar, "goto": cmd_goto, "next": cmd_next}.get(cmd)
     if not handler:
-        print("usage: claude-sessions [list|menu|pick|waybar]", file=sys.stderr)
+        print("usage: claude-sessions [list|menu|pick|waybar|goto <words>|next]", file=sys.stderr)
         sys.exit(1)
     handler()
 
