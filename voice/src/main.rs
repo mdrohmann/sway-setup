@@ -23,7 +23,7 @@
 //!   "next" / "next waiting"                   the next agent that wants you
 //!
 //! Landing on an agent keeps the dictation going, into that agent; landing on
-//! a workspace ends it.
+//! a workspace, or nowhere (no such name, or more than one), ends it.
 //!
 //! The wake word: while idle the daemon keeps the mic open and transcribes
 //! every short utterance (up to 3 s; longer speech is never transcribed),
@@ -668,9 +668,13 @@ fn daemon() -> Result<(), String> {
                                 Err(e) => match heard {
                                     // "Go fix the tests" was a prompt after all.
                                     Heard::Goto(_, true) => d.type_text(sentence),
-                                    // Not found or ambiguous: say so and keep listening,
-                                    // so the name can simply be said again.
-                                    _ => ui.last = e,
+                                    // Not found or ambiguous: say so and stop, rather
+                                    // than go on typing into the pane you meant to
+                                    // leave. "yoho" and the name again retries.
+                                    _ => {
+                                        ui.last = e;
+                                        done = true;
+                                    }
                                 },
                             }
                         }
