@@ -281,6 +281,7 @@ fn navigate(args: &[&str], quiet: bool) -> Result<String, String> {
 enum Event {
     Toggle,
     Listen,
+    Hearing(bool),                // the VAD says speech started / stopped
     Utterance(Instant, Vec<i16>), // when the speech started, the samples
 }
 
@@ -316,6 +317,7 @@ fn record(tx: Sender<Event>) -> std::io::Result<Child> {
                 }
                 if run >= START {
                     speaking = true;
+                    let _ = tx.send(Event::Hearing(true));
                     voiced = run;
                     silence = 0;
                     buf = pre.drain(..).flatten().collect();
@@ -336,6 +338,7 @@ fn record(tx: Sender<Event>) -> std::io::Result<Child> {
                     return;
                 }
                 speaking = false;
+                let _ = tx.send(Event::Hearing(false));
                 run = 0;
                 buf.clear();
             }
@@ -451,16 +454,38 @@ struct Ui {
     listening: bool,
     label: String,
     last: String,
+    hearing: bool,                    // speech is coming in right now
+    said: Option<(String, Instant)>,  // what it heard, shown in the bar for SAY_FOR
 }
 
+const SAY_FOR: Duration = Duration::from_secs(6);
+
 impl Ui {
+    fn say(&mut self, text: &str) {
+        let text = NOISE.replace_all(text, " ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !text.is_empty() {
+            self.said = Some((text, Instant::now()));
+        }
+    }
+
+    // Called every second: drops what was said once it is old.
+    fn expire(&mut self) {
+        if self.said.as_ref().is_some_and(|(_, t)| t.elapsed() > SAY_FOR) {
+            self.said = None;
+            self.show();
+        }
+    }
+
     fn show(&self) {
         let mode = match self.mode {
             Mode::Idle => "idle",
             Mode::Dictating => "dictating",
             Mode::Busy => "busy",
         };
-        let v = serde_json::json!({"mode": mode, "listening": self.listening, "label": self.label, "last": self.last});
+        let said = self.said.as_ref().map_or("", |(s, _)| s.as_str());
+        let v = serde_json::json!({"mode": mode, "listening": self.listening, "label": self.label,
+            "last": self.last, "hearing": self.hearing, "said": said});
         let tmp = state_path().with_extension("tmp");
         if fs::write(&tmp, v.to_string()).is_ok() {
             let _ = fs::rename(&tmp, state_path());
@@ -513,7 +538,14 @@ fn daemon() -> Result<(), String> {
     let _ = fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
     let wake = env::var("VOICE_WAKE").map_or(true, |v| v != "0");
-    let mut ui = Ui { mode: Mode::Idle, listening: wake, label: String::new(), last: "loading the model…".into() };
+    let mut ui = Ui {
+        mode: Mode::Idle,
+        listening: wake,
+        label: String::new(),
+        last: "loading the model…".into(),
+        hearing: false,
+        said: None,
+    };
     ui.show();
     let stt = Stt::load()?;
     ui.last.clear();
@@ -541,6 +573,7 @@ fn daemon() -> Result<(), String> {
         let ev = match rx.recv_timeout(Duration::from_secs(1)) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
+                ui.expire();
                 if cur.as_ref().is_some_and(|d| d.heard_at.elapsed() > IDLE) {
                     cur = None;
                     ui.mode = Mode::Idle;
@@ -556,6 +589,13 @@ fn daemon() -> Result<(), String> {
                 ui.listening = !ui.listening;
                 ui.last = if ui.listening { "listening for \"yoho\"" } else { "wake word paused" }.into();
                 ui.show();
+            }
+            Event::Hearing(on) => {
+                // A paused wake word has its mic closed; nothing to show then.
+                if ui.hearing != on && (cur.is_some() || ui.listening) {
+                    ui.hearing = on;
+                    ui.show();
+                }
             }
             Event::Toggle => {
                 if cur.take().is_some() {
@@ -580,12 +620,20 @@ fn daemon() -> Result<(), String> {
                         if woke { " -> wake" } else { "" });
                     if woke {
                         cur = start_dictation(&mut ui);
+                        ui.say("yoho → listening");
+                        ui.show();
+                    } else if text.split_whitespace().count() <= 4 {
+                        // A short phrase may be a wake word it missed: show it,
+                        // so a "your hope" is seen. Longer talk is not shown.
+                        ui.say(&text);
+                        ui.show();
                     }
                     continue;
                 };
                 if began < d.since {
                     continue; // started before this dictation: the wake word itself, say
                 }
+                ui.last.clear();
                 ui.mode = Mode::Busy;
                 ui.show();
                 let t0 = Instant::now();
@@ -689,6 +737,13 @@ fn daemon() -> Result<(), String> {
                         break;
                     }
                 }
+                // What it heard, and what came of it when that was more than
+                // typing: "Switch to herdr. → Nothing called "herdr"".
+                if ui.last.is_empty() || ui.last == text {
+                    ui.say(&text);
+                } else {
+                    ui.say(&format!("{text} → {}", ui.last));
+                }
                 if done {
                     cur = None;
                     ui.mode = Mode::Idle;
@@ -743,11 +798,23 @@ fn waybar() {
     }
     let label = st["label"].as_str().unwrap_or("");
     let last = st["last"].as_str().unwrap_or("");
-    let text = match mode {
+    let mut text = match mode {
         "dictating" | "busy" => format!("{MIC} {label}"),
         "idle" => MIC.to_string(),
         _ => MIC_OFF.to_string(), // off, paused
     };
+    // Live feedback: a dot while speech is coming in, an ellipsis while it is
+    // transcribed, then for a few seconds what it made of it.
+    if running && st["hearing"] == true {
+        text.push_str(" \u{25cf}");
+    } else if mode == "busy" {
+        text.push_str(" …");
+    }
+    if let Some(said) = st["said"].as_str().filter(|s| !s.is_empty() && running) {
+        let short: String = said.chars().take(60).collect();
+        let more = if said.chars().count() > 60 { "…" } else { "" };
+        text.push_str(&format!("  “{short}{more}”"));
+    }
     let tip = match mode {
         "off" => "Voice: not running -- $mod+y starts dictation".to_string(),
         "paused" => format!("Voice: wake word paused -- $mod+Shift+y or right-click resumes\n$mod+y dictates into the focused agent\n{last}"),
