@@ -18,7 +18,15 @@ REPO=$(CDPATH= cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)
 MODELS=${XDG_DATA_HOME:-$HOME/.local/share}/voice/models
 BASE=https://huggingface.co/ggerganov/whisper.cpp/resolve/main
 
-(cd "$REPO/voice" && cargo build --release)
+# With the Vulkan headers and shader compiler installed, whisper runs on the
+# GPU (the Intel iGPU here); without them, on the CPU. Measured on small.en,
+# daemon-style (model loaded): about as fast for a 3 s utterance (0.4 vs 0.4 s),
+# steadier for a 7 s one (0.7 s, where the CPU drifts from 0.8 to 1.6 s as it
+# heats up), and a tenth of the CPU time -- which the live transcript in the
+# bar, re-running whisper while you speak, needs most.
+FEATURES=
+command -v glslc >/dev/null && [ -e /usr/include/vulkan/vulkan.h ] && FEATURES="--features vulkan"
+(cd "$REPO/voice" && cargo build --release $FEATURES)
 
 mkdir -p "$MODELS"
 for m in ggml-small.en-q5_1.bin "$@"; do

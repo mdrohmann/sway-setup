@@ -10,5 +10,10 @@ webrtc-vad = "0.4"
 serde_json = "1"
 regex = "1"
 
+[features]
+# whisper.cpp on the GPU through Vulkan (the Intel iGPU here); needs
+# libvulkan-dev and glslc to build. bin/voice-setup turns it on when they are there.
+vulkan = ["whisper-rs/vulkan"]
+
 [profile.release]
 opt-level = 3

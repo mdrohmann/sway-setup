@@ -1,6 +1,6 @@
 //! Dictate prompts into herdr agents by voice.
 //!
-//! Usage: voice [start|daemon|dictate|listen|waybar|view <file>|transcribe <file.wav>]
+//! Usage: voice [start|daemon|dictate|listen|waybar|view <file>|transcribe <file.wav>...]
 //!
 //! Saying "yoho" on its own, or `voice dictate` (bound to a sway key), starts
 //! dictation into the herdr pane that is focused at that moment. While dictating, every utterance is
@@ -722,7 +722,10 @@ impl Stt {
         let threads = env::var("VOICE_THREADS")
             .ok()
             .and_then(|t| t.parse().ok())
-            .unwrap_or_else(|| thread::available_parallelism().map_or(4, |n| n.get().min(8) as i32));
+            // On the GPU the CPU threads only feed it: 4 is as fast as 8.
+            .unwrap_or_else(|| if cfg!(feature = "vulkan") { 4 } else {
+                thread::available_parallelism().map_or(4, |n| n.get().min(8) as i32)
+            });
         Ok(Stt { ctx, threads })
     }
 
@@ -1276,17 +1279,22 @@ fn waybar() {
     println!("{}", serde_json::json!({"text": text, "class": [format!("voice-{mode}")], "tooltip": esc(&tip)}));
 }
 
-fn transcribe_file(path: &str) -> Result<(), String> {
-    // Raw 16 kHz mono s16: either a .wav (header skipped) or headerless .raw.
-    let mut bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    if bytes.starts_with(b"RIFF") {
-        bytes.drain(..44);
-    }
-    let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+// One model load for all the files, as in the daemon: the first transcription
+// also pays for warming up (on the GPU, compiling its shaders), the rest show
+// the speed dictation actually gets.
+fn transcribe_files(paths: &[String]) -> Result<(), String> {
     let stt = Stt::load()?;
-    let t0 = Instant::now();
-    let text = stt.transcribe(&pcm)?;
-    println!("{:.2}s  {:?}  {:?}", t0.elapsed().as_secs_f32(), classify(&text), text);
+    for path in paths {
+        // Raw 16 kHz mono s16: either a .wav (header skipped) or headerless .raw.
+        let mut bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        if bytes.starts_with(b"RIFF") {
+            bytes.drain(..44);
+        }
+        let pcm: Vec<i16> = bytes.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let t0 = Instant::now();
+        let text = stt.transcribe(&pcm)?;
+        println!("{:.2}s  {:?}  {:?}", t0.elapsed().as_secs_f32(), classify(&text), text);
+    }
     Ok(())
 }
 
@@ -1301,9 +1309,9 @@ fn main() {
             waybar();
             Ok(())
         }
-        Some("transcribe") if args.len() == 3 => transcribe_file(&args[2]),
+        Some("transcribe") if args.len() >= 3 => transcribe_files(&args[2..]),
         Some("view") if args.len() == 3 => view(&args[2]),
-        _ => Err("usage: voice [start|daemon|dictate|listen|waybar|view <file>|transcribe <file.wav>]".into()),
+        _ => Err("usage: voice [start|daemon|dictate|listen|waybar|view <file>|transcribe <file.wav>...]".into()),
     };
     if let Err(e) = r {
         eprintln!("voice: {e}");

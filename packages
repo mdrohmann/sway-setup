@@ -56,6 +56,8 @@ opt   cargo                   cargo           # voice: built by bin/voice-setup
 opt   pipx                    pipx            # voice: installs piper (read reply), see bin/voice-setup
 opt   cmake                   cmake           # voice: whisper.cpp is built by cmake
 opt   libclang-dev            /usr/lib/llvm-22/lib/libclang.so  # voice: bindgen for whisper.cpp
+opt   libvulkan-dev           /usr/include/vulkan/vulkan.h  # voice: whisper on the GPU (Vulkan)
+opt   glslc                   glslc           # voice: compiles whisper's Vulkan shaders
 req   util-linux              setsid          # webapp launches Chrome detached
 
 # --- locking --------------------------------------------------------------
