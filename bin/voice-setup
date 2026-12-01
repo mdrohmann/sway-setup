@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build voice (voice/, Rust) and download its whisper model.
+# Build voice (voice/, Rust) and download its whisper model and piper voice.
 #
 #   voice-setup            build, and fetch the default model if missing
 #   voice-setup <model>    also fetch another ggml model, e.g. ggml-base.en.bin
@@ -26,6 +26,22 @@ for m in ggml-small.en-q5_1.bin "$@"; do
     echo "fetching $m"
     curl -fL --progress-bar -o "$MODELS/$m.part" "$BASE/$m"
     mv "$MODELS/$m.part" "$MODELS/$m"
+done
+
+# The voice "read reply" speaks with: piper (pipx install piper-tts) and one of
+# its voices, ~60 MB. Without them it falls back to speech-dispatcher's espeak.
+PIPER=${XDG_DATA_HOME:-$HOME/.local/share}/voice/piper
+VOICE=en_US-lessac-medium
+if ! command -v piper >/dev/null; then
+    command -v pipx >/dev/null && pipx install piper-tts || echo "no piper: replies are read with espeak"
+fi
+mkdir -p "$PIPER"
+for f in $VOICE.onnx $VOICE.onnx.json; do
+    [ -s "$PIPER/$f" ] && continue
+    echo "fetching $f"
+    curl -fL --progress-bar -o "$PIPER/$f.part" \
+        "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium/$f"
+    mv "$PIPER/$f.part" "$PIPER/$f"
 done
 
 # A running daemon still has the old binary and model loaded.

@@ -365,11 +365,46 @@ fn speakable(md: &str) -> String {
     out.join("\n")
 }
 
-// Read aloud with speech-dispatcher; the child lives as long as the speech.
+// The piper voice, when bin/voice-setup has fetched one: ~/.local/share/voice/
+// piper/$VOICE_PIPER (default en_US-lessac-medium).onnx, with its .onnx.json.
+fn piper_voice() -> Option<(PathBuf, u64)> {
+    let home = env::var_os("HOME").map(PathBuf::from)?;
+    let name = env::var("VOICE_PIPER").unwrap_or_else(|_| "en_US-lessac-medium".into());
+    let model = home.join(".local/share/voice/piper").join(format!("{name}.onnx"));
+    let conf: serde_json::Value = serde_json::from_slice(&fs::read(model.with_extension("onnx.json")).ok()?).ok()?;
+    let rate = conf["audio"]["sample_rate"].as_u64()?;
+    (model.exists() && which("piper")).then_some((model, rate))
+}
+
+fn which(cmd: &str) -> bool {
+    Command::new("sh").args(["-c", &format!("command -v {cmd}")]).stdout(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+// Read aloud; the child lives as long as the speech. Piper (a natural voice,
+// streamed line by line, so it starts within half a second) when it is set up,
+// otherwise speech-dispatcher's espeak. Piper runs as its own process group, so
+// stopping it stops the player too.
 fn speak(text: &str) -> Option<Child> {
-    let rate = env::var("VOICE_TTS_RATE").unwrap_or_else(|_| "20".into());
-    let mut c = Command::new("spd-say")
-        .args(["-w", "-e", "-r", &rate])
+    use std::os::unix::process::CommandExt;
+    let mut cmd = match piper_voice() {
+        Some((model, rate)) => {
+            // --length-scale below 1 speaks faster.
+            let pace = env::var("VOICE_PIPER_PACE").unwrap_or_else(|_| "0.9".into());
+            let mut c = Command::new("sh");
+            c.args(["-c", r#"piper -m "$1" --length-scale "$2" --output-raw 2>/dev/null | pw-play --raw --rate "$3" --channels 1 --format s16 -"#, "sh"])
+                .arg(model)
+                .args([pace, rate.to_string()])
+                .process_group(0);
+            c
+        }
+        None => {
+            let rate = env::var("VOICE_TTS_RATE").unwrap_or_else(|_| "20".into());
+            let mut c = Command::new("spd-say");
+            c.args(["-w", "-e", "-r", &rate]);
+            c
+        }
+    };
+    let mut c = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -381,7 +416,10 @@ fn speak(text: &str) -> Option<Child> {
 }
 
 fn stop_speaking(c: &mut Child) {
-    let _ = Command::new("spd-say").arg("-C").status(); // cancels what is queued, too
+    // The piper pipeline is a process group (its pid is the group id); for
+    // spd-say there is none, and -C cancels what it has queued.
+    let _ = Command::new("kill").args(["-TERM", "--", &format!("-{}", c.id())]).stderr(Stdio::null()).status();
+    let _ = Command::new("spd-say").arg("-C").status();
     let _ = c.kill();
     let _ = c.wait();
 }
@@ -1277,6 +1315,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Speaks out loud: cargo test -- --ignored speak
+    #[test]
+    #[ignore]
+    fn speak_and_stop() {
+        assert!(piper_voice().is_some(), "piper or its voice is missing");
+        let mut c = speak("Piper is reading replies now. This second sentence should be cut off before it ends.").unwrap();
+        thread::sleep(Duration::from_millis(2500));
+        assert!(matches!(c.try_wait(), Ok(None)), "still speaking");
+        let t0 = Instant::now();
+        stop_speaking(&mut c);
+        thread::sleep(Duration::from_millis(200));
+        let left = Command::new("pgrep").args(["-g", &c.id().to_string()]).output().unwrap().stdout;
+        assert!(left.is_empty(), "left running: {}", String::from_utf8_lossy(&left));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
 
     #[test]
     fn replies() {
