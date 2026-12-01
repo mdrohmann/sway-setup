@@ -32,18 +32,17 @@
         // Dictation ("yoho", $mod+y, or click): a struck-out mic while the
         // daemon is not running or the wake word is paused (right-click or
         // $mod+Shift+y toggles), a white one while it listens, red with the target
-        // "workspace › tab" while the mic is open. A dot while you speak, then
-        // for a few seconds what it heard (and what came of a command); the
-        // tooltip keeps the last of it. The daemon sends RTMIN+11 on every change, so the
+        // "workspace › tab" while the mic is open. A dot while you speak, with
+        // what it makes of it so far (dimmed, revised as you go), then for a few
+        // seconds what it heard (and what came of a command); the tooltip keeps
+        // the last of it. The text is pango markup; `voice waybar` escapes it. The daemon sends RTMIN+11 on every change, so the
         // slow interval only matters for noticing that it exited.
         "exec": "$HOME/.local/bin/voice waybar",
         "return-type": "json",
         "interval": 30,
         "signal": 11,
         "on-click": "$HOME/.local/bin/voice dictate",
-        "on-click-right": "$HOME/.local/bin/voice listen",
-        // It shows what it heard, so the text is not pango markup.
-        "escape": true
+        "on-click-right": "$HOME/.local/bin/voice listen"
     },
 
     "custom/meetings": {

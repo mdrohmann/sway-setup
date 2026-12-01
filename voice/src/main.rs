@@ -46,7 +46,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
@@ -57,6 +57,7 @@ const PREROLL: usize = 10; // frames kept from before speech is detected
 const START: usize = 5; // voiced frames in a row that start an utterance
 const HANGOVER: usize = 27; // ~800 ms of silence ends it
 const MAX_LEN: usize = 30 * RATE; // whisper's window
+const PARTIAL_EVERY: usize = 25; // frames (~750 ms) between live transcripts while speaking
 const IDLE: Duration = Duration::from_secs(60); // silence that ends dictation
 
 // Biases whisper towards the words this is used with -- the submit word above all.
@@ -282,13 +283,20 @@ enum Event {
     Toggle,
     Listen,
     Hearing(bool),                // the VAD says speech started / stopped
+    Partial,                      // a snapshot of the speech so far is in the Live slot
     Utterance(Instant, Vec<i16>), // when the speech started, the samples
 }
+
+// While speech comes in, the recorder keeps the latest snapshot of it here, for
+// the live transcript in the bar. One slot rather than a queue: when whisper is
+// slower than the snapshots, the stale ones are skipped, and the slot is
+// emptied when the utterance ends, so a late nudge never delays the real one.
+type Live = Arc<Mutex<Option<(Instant, Vec<i16>)>>>;
 
 // pw-record writes raw s16 mono at 16 kHz to stdout; the thread cuts it into
 // utterances with the webrtc VAD and hands each one over with the moment it
 // started, so speech from before a dictation began can be dropped.
-fn record(tx: Sender<Event>) -> std::io::Result<Child> {
+fn record(tx: Sender<Event>, live: Live) -> std::io::Result<Child> {
     let mut child = Command::new("pw-record")
         // Named, so mic_in_use_elsewhere can tell this stream from a call.
         .args(["--rate", "16000", "--channels", "1", "--format", "s16", "-P", "{ application.name = voice }", "-"])
@@ -332,7 +340,12 @@ fn record(tx: Sender<Event>) -> std::io::Result<Child> {
             } else {
                 silence += 1;
             }
+            if voiced >= 10 && silence == 0 && (buf.len() / FRAME) % PARTIAL_EVERY == 0 {
+                *live.lock().unwrap() = Some((began, buf.clone()));
+                let _ = tx.send(Event::Partial);
+            }
             if silence >= HANGOVER || buf.len() >= MAX_LEN {
+                *live.lock().unwrap() = None;
                 // A cough or a door is a few voiced frames; a word is more.
                 if voiced >= 10 && tx.send(Event::Utterance(began, std::mem::take(&mut buf))).is_err() {
                     return;
@@ -367,12 +380,13 @@ fn mic_in_use_elsewhere() -> bool {
 struct Mic {
     child: Option<Child>,
     tx: Sender<Event>,
+    live: Live,
 }
 
 impl Mic {
     fn set(&mut self, on: bool) {
         match (on, self.child.is_some()) {
-            (true, false) => match record(self.tx.clone()) {
+            (true, false) => match record(self.tx.clone(), self.live.clone()) {
                 Ok(c) => self.child = Some(c),
                 Err(e) => notify("Voice", &format!("pw-record: {e}")),
             },
@@ -449,6 +463,11 @@ enum Mode {
     Busy,
 }
 
+// Noise tags out, spaces collapsed: what is shown in the bar.
+fn clean(text: &str) -> String {
+    NOISE.replace_all(text, " ").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 struct Ui {
     mode: Mode,
     listening: bool,
@@ -456,14 +475,14 @@ struct Ui {
     last: String,
     hearing: bool,                    // speech is coming in right now
     said: Option<(String, Instant)>,  // what it heard, shown in the bar for SAY_FOR
+    partial: String,                  // the live transcript of what is being said
 }
 
 const SAY_FOR: Duration = Duration::from_secs(6);
 
 impl Ui {
     fn say(&mut self, text: &str) {
-        let text = NOISE.replace_all(text, " ");
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = clean(text);
         if !text.is_empty() {
             self.said = Some((text, Instant::now()));
         }
@@ -485,7 +504,7 @@ impl Ui {
         };
         let said = self.said.as_ref().map_or("", |(s, _)| s.as_str());
         let v = serde_json::json!({"mode": mode, "listening": self.listening, "label": self.label,
-            "last": self.last, "hearing": self.hearing, "said": said});
+            "last": self.last, "hearing": self.hearing, "said": said, "partial": self.partial});
         let tmp = state_path().with_extension("tmp");
         if fs::write(&tmp, v.to_string()).is_ok() {
             let _ = fs::rename(&tmp, state_path());
@@ -545,6 +564,7 @@ fn daemon() -> Result<(), String> {
         last: "loading the model…".into(),
         hearing: false,
         said: None,
+        partial: String::new(),
     };
     ui.show();
     let stt = Stt::load()?;
@@ -566,7 +586,8 @@ fn daemon() -> Result<(), String> {
         }
     });
 
-    let mut mic = Mic { child: None, tx: tx.clone() };
+    let live: Live = Arc::default();
+    let mut mic = Mic { child: None, tx: tx.clone(), live: live.clone() };
     let mut cur: Option<Dictation> = None;
     loop {
         mic.set(cur.is_some() || ui.listening);
@@ -594,6 +615,27 @@ fn daemon() -> Result<(), String> {
                 // A paused wake word has its mic closed; nothing to show then.
                 if ui.hearing != on && (cur.is_some() || ui.listening) {
                     ui.hearing = on;
+                    if on {
+                        ui.partial.clear();
+                    }
+                    ui.show();
+                }
+            }
+            Event::Partial => {
+                // Only while dictating: idle talk is not shown, the wake word is short anyway.
+                let Some((began, pcm)) = live.lock().unwrap().take() else { continue };
+                if cur.as_ref().is_none_or(|d| began < d.since) || ui.mode != Mode::Dictating {
+                    continue;
+                }
+                let t0 = Instant::now();
+                let text = stt.transcribe(&pcm).unwrap_or_default();
+                if env::var_os("VOICE_DEBUG").is_some() {
+                    eprintln!("voice: partial {:.1}s, {:.2}s whisper: {text:?}",
+                        pcm.len() as f32 / RATE as f32, t0.elapsed().as_secs_f32());
+                }
+                // The utterance may have ended while whisper ran; its own result follows.
+                if ui.hearing {
+                    ui.partial = clean(&text);
                     ui.show();
                 }
             }
@@ -636,6 +678,7 @@ fn daemon() -> Result<(), String> {
                 ui.last.clear();
                 ui.mode = Mode::Busy;
                 ui.show();
+                ui.partial.clear(); // shown dimmed through the "…", replaced by the result
                 let t0 = Instant::now();
                 let text = stt.transcribe(&pcm).unwrap_or_else(|e| {
                     eprintln!("voice: whisper: {e}");
@@ -786,6 +829,12 @@ fn client(cmd: &str) -> Result<(), String> {
     Err(format!("the daemon did not start, see {}", runtime_dir().join("voice.log").display()))
 }
 
+// The bar's text is Pango markup (for the dimmed live transcript), so whatever
+// was heard is escaped.
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
 fn waybar() {
     let running = UnixStream::connect(socket_path()).is_ok();
     let st: serde_json::Value = fs::read(state_path())
@@ -799,7 +848,7 @@ fn waybar() {
     let label = st["label"].as_str().unwrap_or("");
     let last = st["last"].as_str().unwrap_or("");
     let mut text = match mode {
-        "dictating" | "busy" => format!("{MIC} {label}"),
+        "dictating" | "busy" => format!("{MIC} {}", esc(label)),
         "idle" => MIC.to_string(),
         _ => MIC_OFF.to_string(), // off, paused
     };
@@ -810,10 +859,18 @@ fn waybar() {
     } else if mode == "busy" {
         text.push_str(" …");
     }
-    if let Some(said) = st["said"].as_str().filter(|s| !s.is_empty() && running) {
+    let partial = st["partial"].as_str().unwrap_or("");
+    if running && !partial.is_empty() && (st["hearing"] == true || mode == "busy") {
+        // The live transcript, dimmed: whisper revises it as more comes in. It
+        // grows at the end, so the end is what is kept.
+        let n = partial.chars().count();
+        let tail: String = partial.chars().skip(n.saturating_sub(60)).collect();
+        let more = if n > 60 { "…" } else { "" };
+        text.push_str(&format!("  <span alpha=\"55%\">“{more}{}”</span>", esc(&tail)));
+    } else if let Some(said) = st["said"].as_str().filter(|s| !s.is_empty() && running) {
         let short: String = said.chars().take(60).collect();
         let more = if said.chars().count() > 60 { "…" } else { "" };
-        text.push_str(&format!("  “{short}{more}”"));
+        text.push_str(&format!("  “{}{more}”", esc(&short)));
     }
     let tip = match mode {
         "off" => "Voice: not running -- $mod+y starts dictation".to_string(),
@@ -823,7 +880,7 @@ fn waybar() {
             "Dictating into {label}\nSay \"yoho\" to submit, \"scratch that\", \"start over\", \"stop dictation\"\nFirst thing said: \"switch to <name>\", \"next\"\n\nLast: {last}"
         ),
     };
-    println!("{}", serde_json::json!({"text": text, "class": [format!("voice-{mode}")], "tooltip": tip}));
+    println!("{}", serde_json::json!({"text": text, "class": [format!("voice-{mode}")], "tooltip": esc(&tip)}));
 }
 
 fn transcribe_file(path: &str) -> Result<(), String> {
