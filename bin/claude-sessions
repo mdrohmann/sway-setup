@@ -1098,12 +1098,29 @@ def cmd_next():
     fail("No window found for the waiting sessions")
 
 
+# The last reply of the agent in a herdr pane (the focused one by default),
+# for the voice daemon's "read reply" and "show reply".
+def cmd_reply():
+    want = sys.argv[2] if len(sys.argv) > 2 else None
+    for p, pane in herdr_list():
+        if (p.get("pane_id") == want) if want else p.get("focused"):
+            if not pane.sid:
+                fail(f"No agent session in {pane.label()}")
+            text = last_reply(transcript_for("", pane.sid))
+            if not text:
+                fail(f"No reply yet in {pane.label()}")
+            print(text)
+            return
+    fail(f"No pane {want}" if want else "No focused herdr pane")
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "menu"
     handler = {"list": cmd_list, "menu": cmd_menu, "pick": cmd_pick,
-               "waybar": cmd_waybar, "goto": cmd_goto, "next": cmd_next}.get(cmd)
+               "waybar": cmd_waybar, "goto": cmd_goto, "next": cmd_next,
+               "reply": cmd_reply}.get(cmd)
     if not handler:
-        print("usage: claude-sessions [list|menu|pick|waybar|goto <words>|next]", file=sys.stderr)
+        print("usage: claude-sessions [list|menu|pick|waybar|goto <words>|next|reply [pane]]", file=sys.stderr)
         sys.exit(1)
     handler()
 

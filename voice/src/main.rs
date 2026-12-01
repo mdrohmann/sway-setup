@@ -1,6 +1,6 @@
 //! Dictate prompts into herdr agents by voice.
 //!
-//! Usage: voice [start|daemon|dictate|listen|waybar|transcribe <file.wav>]
+//! Usage: voice [start|daemon|dictate|listen|waybar|view <file>|transcribe <file.wav>]
 //!
 //! Saying "yoho" on its own, or `voice dictate` (bound to a sway key), starts
 //! dictation into the herdr pane that is focused at that moment. While dictating, every utterance is
@@ -21,6 +21,13 @@
 //!   "switch to <name>" / "go to <name>"       a herdr agent ("scribecut sway")
 //!                                             or a sway workspace ("slack")
 //!   "next" / "next waiting"                   the next agent that wants you
+//!
+//!   "read reply" / "read it"                  read the agent's last reply aloud
+//!                                             ("stop" stops it); dictation goes
+//!                                             on afterwards, for your answer
+//!   "show reply"                              open it in a floating viewer:
+//!                                             "page down", "page up", "top",
+//!                                             "bottom", "close" (or the keys)
 //!
 //! Landing on an agent keeps the dictation going, into that agent; landing on
 //! a workspace, or nowhere (no such name, or more than one), ends it.
@@ -66,6 +73,9 @@ const PROMPT: &str = "Yoho. Claude, herdr, sway, waybar, PR, TimescaleDB.";
 // U+F130 fa-microphone, U+F131 fa-microphone-slash.
 const MIC: &str = "\u{f130}";
 const MIC_OFF: &str = "\u{f131}";
+// U+F028 fa-volume-up, U+F06E fa-eye: reading a reply aloud, showing it.
+const SPEAKER: &str = "\u{f028}";
+const EYE: &str = "\u{f06e}";
 
 fn runtime_dir() -> PathBuf {
     env::var_os("XDG_RUNTIME_DIR")
@@ -108,6 +118,8 @@ enum Heard {
     Cancel,
     Goto(String, bool), // "switch to <name>"; true when said without "to"
     Next,         // "next waiting"
+    Read,         // "read reply": the agent's last reply, aloud
+    Show,         // "show reply": the same, in a viewer
     Nothing,
 }
 
@@ -121,6 +133,32 @@ static GOTO: LazyLock<Regex> = LazyLock::new(|| {
 static NEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:go to |switch to )?(?:the )?next(?: one| waiting| agent| session| ready)?$").unwrap()
 });
+
+static READ: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:read|say) (?:me )?(?:out )?(?:the |its |that )?(?:last )?(?:reply|answer|response|it|that)(?: out)?(?: loud| aloud| to me)?$").unwrap()
+});
+static SHOW: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:show|open|view) (?:me )?(?:the |its )?(?:last )?(?:reply|answer|response)$").unwrap()
+});
+// While a reply is read aloud the mic hears it too, so what comes in is the
+// reply mixed with you: "stop" anywhere in it counts.
+static STOP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(?:stop|quiet|enough|shut up|be quiet)\b").unwrap());
+
+// What the viewer understands, as the key it stands for.
+fn view_cmd(text: &str) -> Option<&'static str> {
+    let norm = normalize(&NOISE.replace_all(text, " "));
+    let norm = norm.trim_start_matches("go ").trim_start_matches("to ").trim_start_matches("the ");
+    Some(match norm {
+        "page down" | "next page" | "down" | "scroll down" | "more" | "next" | "continue" | "page" => "down",
+        "page up" | "previous page" | "up" | "scroll up" | "back" | "previous" => "up",
+        "top" | "start" | "beginning" | "first page" => "top",
+        "bottom" | "end" | "last page" => "end",
+        "close" | "close it" | "close that" | "close reply" | "close the reply" | "done" | "quit" | "exit"
+        | "yoho" | "yo ho" => "close",
+        _ => return None,
+    })
+}
 
 // The whole utterance must be the wake word, so it is not set off by "yoho"
 // in the middle of a conversation. Whisper writes it a few ways.
@@ -182,6 +220,12 @@ fn classify(text: &str) -> Heard {
     let norm = normalize(text);
     if NEXT.is_match(&norm) {
         return Heard::Next;
+    }
+    if READ.is_match(&norm) {
+        return Heard::Read;
+    }
+    if SHOW.is_match(&norm) {
+        return Heard::Show;
     }
     if let Some(c) = GOTO.captures(&norm) {
         return Heard::Goto(c[2].to_string(), c.get(1).is_none());
@@ -275,6 +319,226 @@ fn navigate(args: &[&str], quiet: bool) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&o.stderr).trim().to_string())
     }
+}
+
+// --- replies -------------------------------------------------------------------------
+
+// The reply as it should sound: no code (read out, it is noise), no tables, no
+// markdown punctuation, links as their text.
+fn speakable(md: &str) -> String {
+    static LINK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([^\]]*)\]\([^)]*\)").unwrap());
+    static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://\S+").unwrap());
+    static MARKS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[*_`#>|]+").unwrap());
+    let mut out = Vec::new();
+    let (mut fence, mut table) = (false, false);
+    for line in md.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            if !fence {
+                out.push("(code)".to_string());
+            }
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
+        if t.starts_with('|') {
+            if !table {
+                out.push("(a table)".to_string());
+            }
+            table = true;
+            continue;
+        }
+        table = false;
+        let t = t.trim_start_matches(['-', '+']).trim_start();
+        let t = LINK.replace_all(t, "$1");
+        let t = URL.replace_all(&t, "a link");
+        let t = MARKS.replace_all(&t, "");
+        let t = t.trim();
+        if !t.is_empty() {
+            // A line without its own full stop would run into the next one.
+            let end = if t.ends_with(['.', '!', '?', ':', ';', ',']) { "" } else { "." };
+            out.push(format!("{t}{end}"));
+        }
+    }
+    out.join("\n")
+}
+
+// Read aloud with speech-dispatcher; the child lives as long as the speech.
+fn speak(text: &str) -> Option<Child> {
+    let rate = env::var("VOICE_TTS_RATE").unwrap_or_else(|_| "20".into());
+    let mut c = Command::new("spd-say")
+        .args(["-w", "-e", "-r", &rate])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| notify("Voice", &format!("spd-say: {e}")))
+        .ok()?;
+    let _ = c.stdin.take()?.write_all(text.as_bytes()); // dropped: EOF
+    Some(c)
+}
+
+fn stop_speaking(c: &mut Child) {
+    let _ = Command::new("spd-say").arg("-C").status(); // cancels what is queued, too
+    let _ = c.kill();
+    let _ = c.wait();
+}
+
+fn reply_path() -> PathBuf {
+    runtime_dir().join("voice-reply.md")
+}
+
+fn view_socket() -> PathBuf {
+    runtime_dir().join("voice-view.sock")
+}
+
+// A floating foot running `voice view` (see the sway config's for_window).
+fn show(text: &str) -> Option<Child> {
+    fs::write(reply_path(), text).ok()?;
+    let exe = env::current_exe().ok()?;
+    Command::new("foot")
+        .args(["--app-id=voice-reply", "--window-size-chars=100x40"])
+        .arg(exe)
+        .arg("view")
+        .arg(reply_path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| notify("Voice", &format!("foot: {e}")))
+        .ok()
+}
+
+fn tell_viewer(key: &str) {
+    if let Ok(mut s) = UnixStream::connect(view_socket()) {
+        let _ = s.write_all(format!("{key}\n").as_bytes());
+    }
+}
+
+// A pager in the terminal it runs in, driven by keys and, through its socket,
+// by voice. less would do, but nothing can type into it from outside.
+fn view(path: &str) -> Result<(), String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+    let (tx, rx) = mpsc::channel::<String>();
+    let sock = view_socket();
+    let _ = fs::remove_file(&sock);
+    let listener = UnixListener::bind(&sock).map_err(|e| format!("{}: {e}", sock.display()))?;
+    let t = tx.clone();
+    thread::spawn(move || {
+        for conn in listener.incoming().flatten() {
+            let mut line = String::new();
+            if BufReader::new(&conn).read_line(&mut line).is_ok() {
+                let _ = t.send(line.trim().to_string());
+            }
+        }
+    });
+    thread::spawn(move || {
+        let mut stdin = std::io::stdin();
+        let mut b = [0u8; 16];
+        while let Ok(n) = stdin.read(&mut b) {
+            let key = match &b[..n] {
+                b" " | b"f" | b"\x1b[6~" => "down",
+                b"j" | b"\r" | b"\x1b[B" => "line-down",
+                b"k" | b"\x1b[A" => "line-up",
+                b"b" | b"\x1b[5~" => "up",
+                b"g" | b"<" | b"\x1b[H" => "top",
+                b"G" | b">" | b"\x1b[F" => "end",
+                b"q" | b"\x1b" | b"\x03" => "close",
+                [] => return, // the terminal went away; foot's SIGHUP ends us
+                _ => continue,
+            };
+            if tx.send(key.into()).is_err() {
+                return;
+            }
+        }
+    });
+    let tty = || fs::File::open("/dev/tty").map(Stdio::from).unwrap_or(Stdio::null());
+    let _ = Command::new("stty").args(["raw", "-echo"]).stdin(tty()).status();
+    let mut out = std::io::stdout();
+    let _ = write!(out, "\x1b[?1049h\x1b[?25l");
+    let mut top = 0usize;
+    loop {
+        let (rows, cols) = Command::new("stty")
+            .arg("size")
+            .stdin(tty())
+            .output()
+            .ok()
+            .and_then(|o| {
+                let s = String::from_utf8_lossy(&o.stdout).to_string();
+                let mut it = s.split_whitespace().map(|x| x.parse::<usize>().ok());
+                Some((it.next()??, it.next()??))
+            })
+            .unwrap_or((40, 100));
+        let lines = wrap(&text, cols.max(20) - 1);
+        let page = rows.saturating_sub(2).max(1);
+        let last_top = lines.len().saturating_sub(page);
+        top = top.min(last_top);
+        let mut screen = String::from("\x1b[H\x1b[2J");
+        for (s, style) in lines.iter().skip(top).take(page) {
+            screen.push_str(&format!("{style}{s}\x1b[0m\r\n"));
+        }
+        let pct = if last_top == 0 { 100 } else { top * 100 / last_top };
+        screen.push_str(&format!(
+            "\x1b[{rows};1H\x1b[7m {pct:>3}%  space/b g/G q  ·  say \"page down\", \"page up\", \"close\" \x1b[0m"
+        ));
+        let _ = out.write_all(screen.as_bytes());
+        let _ = out.flush();
+        match rx.recv().as_deref() {
+            Ok("down") => top = (top + page.saturating_sub(1).max(1)).min(last_top),
+            Ok("up") => top = top.saturating_sub(page.saturating_sub(1).max(1)),
+            Ok("line-down") => top = (top + 1).min(last_top),
+            Ok("line-up") => top = top.saturating_sub(1),
+            Ok("top") => top = 0,
+            Ok("end") => top = last_top,
+            Ok("close") | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    let _ = write!(out, "\x1b[?25h\x1b[?1049l");
+    let _ = out.flush();
+    let _ = Command::new("stty").arg("sane").stdin(tty()).status();
+    let _ = fs::remove_file(&sock);
+    Ok(())
+}
+
+// Word-wrapped lines, each with its style: headings bold, code dimmed.
+fn wrap(text: &str, width: usize) -> Vec<(String, &'static str)> {
+    let mut out = Vec::new();
+    let mut fence = false;
+    for line in text.lines() {
+        let fenced = line.trim_start().starts_with("```");
+        let style = if fence || fenced {
+            "\x1b[2m"
+        } else if line.starts_with('#') {
+            "\x1b[1m"
+        } else {
+            ""
+        };
+        if fenced {
+            fence = !fence;
+        }
+        let mut cur = String::new();
+        let mut n = 0;
+        for word in line.split_inclusive(' ') {
+            let w = word.chars().count();
+            if n + w > width && n > 0 {
+                out.push((std::mem::take(&mut cur), style));
+                n = 0;
+            }
+            // A word longer than the line is cut where the line ends.
+            for c in word.chars() {
+                if n == width {
+                    out.push((std::mem::take(&mut cur), style));
+                    n = 0;
+                }
+                cur.push(c);
+                n += 1;
+            }
+        }
+        out.push((cur, style));
+    }
+    out
 }
 
 // --- audio ------------------------------------------------------------------------
@@ -461,6 +725,8 @@ enum Mode {
     Idle,
     Dictating,
     Busy,
+    Reading, // a reply is read aloud
+    Viewing, // a reply is open in the viewer
 }
 
 // Noise tags out, spaces collapsed: what is shown in the bar.
@@ -501,6 +767,8 @@ impl Ui {
             Mode::Idle => "idle",
             Mode::Dictating => "dictating",
             Mode::Busy => "busy",
+            Mode::Reading => "reading",
+            Mode::Viewing => "viewing",
         };
         let said = self.said.as_ref().map_or("", |(s, _)| s.as_str());
         let v = serde_json::json!({"mode": mode, "listening": self.listening, "label": self.label,
@@ -518,6 +786,21 @@ struct Dictation {
     typed: Vec<usize>, // characters typed per utterance, for "scratch that"
     since: Instant,
     heard_at: Instant,
+    reader: Option<Child>, // spd-say, while a reply is read aloud
+    viewer: Option<Child>, // the foot with the reply in it
+}
+
+// However a dictation ends -- "yoho", $mod+y, a switch away -- the reading
+// stops and the viewer closes with it.
+impl Drop for Dictation {
+    fn drop(&mut self) {
+        if let Some(c) = self.reader.as_mut() {
+            stop_speaking(c);
+        }
+        if self.viewer.is_some() {
+            tell_viewer("close");
+        }
+    }
 }
 
 impl Dictation {
@@ -546,7 +829,7 @@ fn start_dictation(ui: &mut Ui) -> Option<Dictation> {
     ui.last.clear();
     ui.show();
     let now = Instant::now();
-    Some(Dictation { target, typed: Vec::new(), since: now, heard_at: now })
+    Some(Dictation { target, typed: Vec::new(), since: now, heard_at: now, reader: None, viewer: None })
 }
 
 fn daemon() -> Result<(), String> {
@@ -595,7 +878,26 @@ fn daemon() -> Result<(), String> {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
                 ui.expire();
-                if cur.as_ref().is_some_and(|d| d.heard_at.elapsed() > IDLE) {
+                if let Some(d) = cur.as_mut() {
+                    // The reading or the viewer is over: back to dictating, and
+                    // what the mic caught of the speech is dropped.
+                    let read = d.reader.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+                    let viewed = d.viewer.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
+                    if read || viewed {
+                        if read {
+                            d.reader = None;
+                        }
+                        if viewed {
+                            d.viewer = None;
+                        }
+                        d.since = Instant::now();
+                        d.heard_at = Instant::now();
+                        ui.mode = Mode::Dictating;
+                        ui.last = format!("dictating into {} again", d.target.label);
+                        ui.show();
+                    }
+                }
+                if cur.as_ref().is_some_and(|d| d.reader.is_none() && d.viewer.is_none() && d.heard_at.elapsed() > IDLE) {
                     cur = None;
                     ui.mode = Mode::Idle;
                     ui.last = "stopped after a minute of silence".into();
@@ -675,6 +977,32 @@ fn daemon() -> Result<(), String> {
                 if began < d.since {
                     continue; // started before this dictation: the wake word itself, say
                 }
+                if d.reader.is_some() || d.viewer.is_some() {
+                    // Only "stop" while reading -- the rest is the reply itself,
+                    // coming back through the mic -- and only paging while viewing.
+                    let text = stt.transcribe(&pcm).unwrap_or_default();
+                    eprintln!("voice: {secs:.1}s audio while {}: {text:?}",
+                        if d.reader.is_some() { "reading" } else { "viewing" });
+                    if let Some(c) = d.reader.as_mut() {
+                        if STOP.is_match(&normalize(&text)) || is_wake(&text) {
+                            stop_speaking(c);
+                            d.reader = None;
+                            d.since = Instant::now();
+                            d.heard_at = Instant::now();
+                            ui.mode = Mode::Dictating;
+                            ui.say(&format!("{} → stopped reading", clean(&text)));
+                            ui.show();
+                        }
+                    } else if let Some(key) = view_cmd(&text) {
+                        tell_viewer(key);
+                        ui.say(&format!("{} → {key}", clean(&text)));
+                        ui.show();
+                    } else {
+                        ui.say(&format!("{} → say \"page down\", \"page up\" or \"close\"", clean(&text)));
+                        ui.show();
+                    }
+                    continue;
+                }
                 ui.last.clear();
                 ui.mode = Mode::Busy;
                 ui.show();
@@ -693,7 +1021,7 @@ fn daemon() -> Result<(), String> {
                 // follows the one that ends the dictation is dropped.
                 for sentence in sentences(&text) {
                     let mut heard = classify(sentence);
-                    if matches!(heard, Heard::Goto(..) | Heard::Next) && !d.typed.is_empty() {
+                    if matches!(heard, Heard::Goto(..) | Heard::Next | Heard::Read | Heard::Show) && !d.typed.is_empty() {
                         heard = Heard::Text(sentence.to_string());
                     }
                     if heard != Heard::Nothing {
@@ -768,6 +1096,29 @@ fn daemon() -> Result<(), String> {
                                     }
                                 },
                             }
+                        }
+                        Heard::Read | Heard::Show => {
+                            // The reply of the agent being dictated into; dictation
+                            // goes on once it has been read or closed, for an answer.
+                            match navigate(&["reply", &d.target.pane], true) {
+                                Ok(reply) if heard == Heard::Read => {
+                                    d.reader = speak(&speakable(&reply));
+                                    if d.reader.is_some() {
+                                        ui.mode = Mode::Reading;
+                                        ui.last = format!("reading the reply of {} -- say \"stop\"", d.target.label);
+                                    }
+                                }
+                                Ok(reply) => {
+                                    d.viewer = show(&reply);
+                                    if d.viewer.is_some() {
+                                        ui.mode = Mode::Viewing;
+                                        ui.last = format!("the reply of {} -- \"page down\", \"close\"", d.target.label);
+                                    }
+                                }
+                                Err(e) => ui.last = e,
+                            }
+                            // Whatever was said after it in the same breath is dropped.
+                            break;
                         }
                         Heard::Stop => done = true,
                         Heard::Cancel => {
@@ -849,6 +1200,8 @@ fn waybar() {
     let last = st["last"].as_str().unwrap_or("");
     let mut text = match mode {
         "dictating" | "busy" => format!("{MIC} {}", esc(label)),
+        "reading" => format!("{SPEAKER} {}", esc(label)),
+        "viewing" => format!("{EYE} {}", esc(label)),
         "idle" => MIC.to_string(),
         _ => MIC_OFF.to_string(), // off, paused
     };
@@ -876,8 +1229,10 @@ fn waybar() {
         "off" => "Voice: not running -- $mod+y starts dictation".to_string(),
         "paused" => format!("Voice: wake word paused -- $mod+Shift+y or right-click resumes\n$mod+y dictates into the focused agent\n{last}"),
         "idle" => format!("Voice: say \"yoho\" or $mod+y to dictate into the focused agent\n$mod+Shift+y or right-click pauses listening\n{last}"),
+        "reading" => format!("Reading the reply of {label} aloud\nSay \"stop\" to stop; dictation goes on after it\n\nLast: {last}"),
+        "viewing" => format!("The reply of {label} is open\nSay \"page down\", \"page up\", \"top\", \"bottom\", \"close\"\n\nLast: {last}"),
         _ => format!(
-            "Dictating into {label}\nSay \"yoho\" to submit, \"scratch that\", \"start over\", \"stop dictation\"\nFirst thing said: \"switch to <name>\", \"next\"\n\nLast: {last}"
+            "Dictating into {label}\nSay \"yoho\" to submit, \"scratch that\", \"start over\", \"stop dictation\"\nFirst thing said: \"switch to <name>\", \"next\", \"read reply\", \"show reply\"\n\nLast: {last}"
         ),
     };
     println!("{}", serde_json::json!({"text": text, "class": [format!("voice-{mode}")], "tooltip": esc(&tip)}));
@@ -909,7 +1264,8 @@ fn main() {
             Ok(())
         }
         Some("transcribe") if args.len() == 3 => transcribe_file(&args[2]),
-        _ => Err("usage: voice [start|daemon|dictate|listen|waybar|transcribe <file.wav>]".into()),
+        Some("view") if args.len() == 3 => view(&args[2]),
+        _ => Err("usage: voice [start|daemon|dictate|listen|waybar|view <file>|transcribe <file.wav>]".into()),
     };
     if let Err(e) = r {
         eprintln!("voice: {e}");
@@ -921,6 +1277,24 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replies() {
+        assert_eq!(classify("Read reply."), Heard::Read);
+        assert_eq!(classify("Read me the last answer."), Heard::Read);
+        assert_eq!(classify("Read it out loud."), Heard::Read);
+        assert_eq!(classify("Show the reply."), Heard::Show);
+        assert_eq!(classify("Read the file and fix it."), Heard::Text("Read the file and fix it.".into()));
+        assert_eq!(view_cmd("Page down."), Some("down"));
+        assert_eq!(view_cmd("Go to the top."), Some("top"));
+        assert_eq!(view_cmd("Close it."), Some("close"));
+        assert_eq!(view_cmd("Hmm, interesting."), None);
+        assert!(STOP.is_match(&normalize("the PR is merged and Stop!")));
+        let md = "## Done\n\n- **Tests:** pass, see [the PR](https://x/1).\n```sh\nmake\n```\n| a | b |\n|---|---|\nMore at https://example.com";
+        assert_eq!(speakable(md), "Done.\nTests: pass, see the PR.\n(code)\n(a table)\nMore at a link.");
+        let w = wrap("aaa bbb ccc\n# H", 7);
+        assert_eq!(w.iter().map(|x| x.0.as_str()).collect::<Vec<_>>(), ["aaa ", "bbb ccc", "# H"]);
+    }
 
     #[test]
     fn meta_commands() {

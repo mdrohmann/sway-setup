@@ -429,7 +429,9 @@ window#waybar {
 }
 
 #custom-voice.voice-dictating,
-#custom-voice.voice-busy {
+#custom-voice.voice-busy,
+#custom-voice.voice-reading,
+#custom-voice.voice-viewing {
     color: #fb4934;
 }
 

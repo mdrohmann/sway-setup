@@ -586,6 +586,8 @@ for_window [app_id="^chrome-calendar\.google\.com__"] \
 # The $mod+g session picker. Its size comes from foot's --window-size-chars,
 # not from a resize here, so there is nothing for a for_window resize to race.
 for_window [app_id="^claude-picker$"] floating enable, move position center
+# The voice daemon's "show reply" viewer; sized by foot, like the picker.
+for_window [app_id="^voice-reply$"] floating enable, move position center
 for_window [window_role="pop-up"] floating enable
 for_window [window_role="bubble"] floating enable
 for_window [window_role="dialog"] floating enable
