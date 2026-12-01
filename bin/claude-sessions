@@ -331,14 +331,56 @@ def under_herdr(pid):
 
 
 # Walk up until a parent is a process herdr knows about.
+#
+# Needed only for a session herdr does not know by id (one that was resumed or
+# cleared in place keeps its pane but not its id), and the walk asks herdr about
+# EVERY pane -- most of the picker's start-up time. A process never moves to
+# another pane, so the answer is kept, keyed by pid and start time (pids get
+# reused), and good for as long as that process lives and its pane exists.
+PANE_CACHE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "claude-sessions-panes.json")
+
+
+def load_cache():
+    try:
+        with open(PANE_CACHE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(cache):
+    try:
+        tmp = PANE_CACHE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(cache, f)
+        os.replace(tmp, PANE_CACHE)
+    except OSError:
+        pass
+
+
+def proc_key(pid):
+    return f"{pid}:{starttime_of(pid)}"
+
+
+def key_alive(k):
+    pid, _, start = (k or "").partition(":")
+    return pid.isdigit() and starttime_of(int(pid)) == start
+
+
 def herdr_for_ancestry(pid):
+    key = proc_key(pid)
+    cache = load_cache()
+    known = {pane.pane_id: pane for _, pane in herdr_list()}
+    if cache.get(key) in known:
+        return known[cache[key]]
     panes = herdr_panes()
-    if not panes:
-        return None
-    for p in ancestry(pid):
-        if p in panes:
-            return panes[p]
-    return None
+    found = next((panes[p] for p in ancestry(pid) if p in panes), None)
+    if found:
+        # Entries for processes that have since exited go out with this write.
+        cache = {k: v for k, v in cache.items() if k == "client" or key_alive(k)}
+        cache[key] = found.pane_id
+        save_cache(cache)
+    return found
 
 
 # The window every herdr pane is seen through: the terminal a herdr CLIENT is
@@ -354,6 +396,13 @@ def herdr_client_win():
     if _herdr_win is not False:
         return _herdr_win
     _herdr_win = None
+    # Finding the client means reading every process's comm; the one found last
+    # time is tried first (kept in the pane cache, see herdr_for_ancestry).
+    cache = load_cache()
+    if key_alive(cache.get("client")):
+        _herdr_win = win_for_ancestry(int(cache["client"].split(":")[0]))
+        if _herdr_win:
+            return _herdr_win
     for pid in all_pids():
         try:
             with open(f"/proc/{pid}/comm") as f:
@@ -367,6 +416,8 @@ def herdr_client_win():
             continue
         _herdr_win = win_for_ancestry(pid)
         if _herdr_win:
+            cache["client"] = proc_key(pid)
+            save_cache(cache)
             break
     return _herdr_win
 
